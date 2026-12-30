@@ -18,7 +18,9 @@ Play **Sanctum of Slaughter**, the first Boltgun’s 12-round Horde arena, from 
 
 ## Play
 
-Launch Boltgun 2 through Steam, select **Horde Mode**, then choose Malum or Nyra and a difficulty. Once the arena loads, select **Continue**.
+Launch Boltgun 2 through Steam, select **Horde Mode**, then choose Malum or Nyra and a difficulty. Select **Continue** when prompted.
+
+In a [Steam test on one Windows PC](tests/Parity.md#load-and-gameplay-checks), version 1.1.0 took 12.9 seconds to load the arena and 11.9 seconds to restart. Times vary by system.
 
 ## Update or remove
 
@@ -31,4 +33,4 @@ Close Boltgun 2 and reopen the patcher.
 
 The mod acts as a compatibility layer between the two games. It reads the arena and wave data from Boltgun and uses Boltgun 2’s engine to run Horde Mode.
 
-Loading takes longer because the mod has to unpack the original assets, convert them and rebuild the arena each time you start a run.
+Each time you start or restart a run, the mod reads the original assets, converts them in memory and rebuilds the arena in Boltgun 2.
