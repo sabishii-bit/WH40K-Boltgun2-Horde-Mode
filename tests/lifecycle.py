@@ -136,11 +136,18 @@ function gs:OpenLevel(w,name,absolute,options)
     assert(gi.CampaignState.CampaignId.A==0)
     requested=true
 end
-H.GetPlayerController=function() return {GetHUD=function() return {CloseAllMenus=function() end} end} end
+H.GetPlayerController=function()
+    return {IsValid=function() return false end,GetHUD=function() return {CloseAllMenus=function() end} end}
+end
 FindFirstOf=function(name)
     if name=='BGDifficultySubsystem' then return {SetCurrentDifficultyLevel=function(_,n) assert(n==2) end} end
 end
 prepareCard=function() end
+local hooks={}
+RegisterHook=function(name,fn)
+    assert(not hooks[name],"duplicate hook "..name)
+    hooks[name]=fn
+end
 phase,selected,level='travel','Boltgun.Player.Character.Malum',2
 tick()
 assert(requested and suspended and phase=='loading')
@@ -150,25 +157,131 @@ world.id=32
 tick()
 assert(phase=='idle' and not session,'failed travel stuck in loading state')
 assert(not suspended and gi.CampaignState.CampaignId.A==1)
-function gs:OpenLevel(_,name)
-    assert(name:find('SA_MainMenu_Scene'))
+function gs:OpenLevel()
+    error('unexpected direct level travel')
+end
+local library=commonLibrary()
+function library:OpenMenuLevel(w,transition)
+    assert(w==world and transition==1,'used first-launch menu transition')
     returns=returns+1
 end
 
+local function button(i)
+    return {IsValid=gi.IsValid,GetAddress=function() return i end,v=4,e=true,
+        GetVisibility=function(b) return b.v end,SetVisibility=function(b,v) b.v=v end,
+        GetIsEnabled=function(b) return b.e end,SetIsEnabled=function(b,v) b.e=v end}
+end
+local gameOver=button(65)
+gameOver.Button_LoadLastSave=button(66)
+gameOver.Button_RestartLevel=button(67)
+gameOver.IsActivated=function() return true end
+local focus=0
+gameOver.Button_RestartLevel.SetUserFocus=function() focus=focus+1 end
+local context={get=function() return gameOver end}
+local construct=assert(hooks[deathUI..':Construct'])
+local restart=assert(hooks[deathUI..':'..restartEvent])
+construct(context)
+restart(context)
+assert(focus==0 and phase=='idle' and gameOver.Button_LoadLastSave.e,'intercepted campaign death')
 local dead={IsValid=function() return true end,GetAddress=function() return 42 end,
             IsDead=function() return true end,K2_GetActorLocation=function() return {Z=Z} end}
-H.GetPlayer=function() return dead end
 setmetatable(labels,{__index=function(_,key) return key end})
+suspendCampaign(gi)
+local original=suspended
 world.name,world.id='/HiveCity_C/',33
 phase,lastTime='playing',5
-session={index=1,wave=1,player=42,world=world.id,clock=5,active={},moving={}}
+local stopped=0
+session={index=4,wave=1,player=42,world=world.id,clock=5,active={},moving={},
+         effects={close=function() stopped=stopped+1 end}}
+H.GetPlayer=function() return nil end
 tick()
-realtime=103.9
+assert(phase=='playing' and stopped==0,'lost possession triggered Game Over')
+realtime=101
+H.GetPlayer=function() return dead end
+FindAllOf=function(name) return name=="WB_Death_C" and {gameOver} or {} end
+construct(context)
 tick()
-assert(returns==0 and phase=='playing','death grace period ended early')
-realtime=104.1
+H.GetPlayer=function() return nil end
+for _,time in ipairs({103.9,104.1,120,400,3701}) do
+    -- Cached widgets can run their own visibility bindings after activation.
+    gameOver.Button_LoadLastSave.v,gameOver.Button_LoadLastSave.e=4,true
+    realtime=time
+    tick()
+    assert(returns==0 and phase=='defeated' and session.index==4,'Game Over exited without input')
+    assert(session.clock==5 and stopped==1 and focus==1,'advanced combat, repeated cleanup or stole focus')
+    assert(gameOver.Button_LoadLastSave.v==1 and not gameOver.Button_LoadLastSave.e)
+end
+restart({get=function() return button(80) end})
+assert(phase=='defeated','unrelated widget restarted Horde')
+restart(context)
+restart(context)
+assert(phase=='loading' and not session and suspended==original)
+assert(selected=='Boltgun.Player.Character.Malum' and level==2)
+local built=0
+local fresh={IsValid=gi.IsValid,IsDead=function() return false end,GetAddress=function() return 43 end}
+begin=function(w,p)
+    assert(w.id==34 and p==fresh and gi.CampaignState.CampaignId.A==0)
+    built=built+1
+    phase='playing'
+    session={player=43,world=w.id,index=1,clock=0,moving={}}
+end
+H.GetPlayer=function() return fresh end
 tick()
-assert(returns==1 and phase=='returning' and not session,'paused death did not return to menu')
+assert(built==0 and returns==0,'restart reused the previous world')
+world.id,realtime=34,0
+tick()
+assert(built==1 and phase=='playing' and session.index==1 and suspended==original)
+-- Active runs should only scan for a controller on first use or replacement.
+do
+    local getWorld,getPlayer,getController,isPaused=H.GetWorld,H.GetPlayer,H.GetPlayerController,gs.IsGamePaused
+    local scans,checks=0,0
+    local function makeController()
+        return {Pawn=fresh,live=true,IsValid=function(c) return c.live end,
+            GetWorld=function(c) assert(c.live,'used stale controller') return world end}
+    end
+    local pc=makeController()
+    session.active,session.wave={},0
+    fresh.K2_GetActorLocation=function() return {Z=Z} end
+    H.GetPlayerController=function() scans=scans+1 return pc end
+    H.GetPlayer=function() error('scanned for pawn during gameplay') end
+    H.GetWorld=function() error('scanned for world during gameplay') end
+    gs.IsGamePaused=function() checks=checks+1 return true end
+    tick()
+    tick()
+    assert(scans==1 and checks==2 and session.controller==pc)
+    pc.live=false
+    pc=makeController()
+    phase='complete'
+    tick()
+    tick()
+    assert(scans==2 and checks==4 and session.controller==pc,'controller did not recover')
+    H.GetWorld,H.GetPlayer,H.GetPlayerController,gs.IsGamePaused=getWorld,getPlayer,getController,isPaused
+end
+phase='complete'
+fresh.IsDead=function() return true end
+tick()
+assert(not session.controller,'controller retained on Game Over')
+assert(phase=='defeated' and returns==0 and focus==2,'exit encounter death failed')
+-- Native travel may replace the world before we receive the click callback.
+world.id=35
+fresh.IsDead=function() return false end
+begin=function(w,p)
+    assert(p==fresh and w.id==35)
+    built=built+1
+    phase='playing'
+    session={player=43,world=w.id,index=1,clock=0,moving={}}
+end
+tick()
+assert(built==2 and phase=='playing' and returns==0 and suspended==original)
+H.GetPlayer=function() return nil end
+tick()
+assert(phase=='defeated' and focus==3,'native death screen without a pawn was ignored')
+world.name,world.id='SA_MainMenu_Scene',36
+tick()
+assert(phase=='idle' and not suspended and not session and returns==0,'duplicate native menu travel')
+assert(gi.CampaignState.CampaignId.A==1 and gameOver.Button_LoadLastSave.e and gameOver.Button_LoadLastSave.v==4)
+back(world)
+assert(returns==1 and phase=='returning')
 """
 
 
@@ -176,5 +289,6 @@ if __name__ == "__main__":
     path = ROOT / "build/generated/BoltgunHorde/Scripts/main.lua"
     lua = LuaRuntime()
     lua.execute(MOCKS + STUBS)
-    lua.execute(path.read_text(encoding="utf-8") + "\n" + TEST, name="@generated/main.lua")
-    print("Passed Steam menu activation, campaign suspension, pause layout and restoration, gate clearance, failed travel and paused death.")
+    script = path.read_text(encoding="utf-8")
+    lua.execute(script + "\nlocal function check()\n" + TEST + "\nend\ncheck()", name="@generated/main.lua")
+    print("Passed Steam menu activation, campaign suspension, pause layout, gates, failed travel, Game Over waiting, restart and return.")

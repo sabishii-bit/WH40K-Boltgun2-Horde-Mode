@@ -68,7 +68,8 @@ Surface detail::lod0(Bytes data) {
     result.vertices.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const size_t p = pos + 16 + i*12;
-        // Packed tangent Z is the second signed-normalized vector in each pair.
+        // Tangent X and Z use signed normalized bytes. Z.w is the sign of
+        // the original tangent frame, needed by mirrored normal maps.
         const size_t n = tangents + i*8 + 4;
         const float nx = read<int8_t>(data,n), ny = read<int8_t>(data,n+1), nz = read<int8_t>(data,n+2);
         const float norm = std::sqrt(nx*nx + ny*ny + nz*nz);
@@ -76,7 +77,9 @@ Surface detail::lod0(Bytes data) {
         Surface::Vertex v{read<float>(data,p), read<float>(data,p+4), read<float>(data,p+8),
                           norm ? nx/norm : 0.f, norm ? ny/norm : 0.f, norm ? nz/norm : 1.f,
                           full ? read<float>(data,uv) : half(read<uint16_t>(data,uv)),
-                          full ? read<float>(data,uv+4) : half(read<uint16_t>(data,uv+2))};
+                          full ? read<float>(data,uv+4) : half(read<uint16_t>(data,uv+2)),
+                          read<int8_t>(data,n-4)/127.f, read<int8_t>(data,n-3)/127.f,
+                          read<int8_t>(data,n-2)/127.f, read<int8_t>(data,n+3)<0 ? -1.f : 1.f};
         check(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
               std::isfinite(v.u) && std::isfinite(v.v));
         result.vertices.push_back(v);

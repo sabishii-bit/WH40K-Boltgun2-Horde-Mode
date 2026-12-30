@@ -14,11 +14,10 @@ Bytes take(Bytes b, size_t& p, size_t n) {
     return part;
 }
 std::vector<uint8_t> file(const Pak& pak, const std::string& name) {
-    for (const auto& e : pak.files()) if (e.path == name) {
-        require(e.size < 256*1024*1024);
-        return pak.read(e);
-    }
-    throw std::runtime_error("Missing asset: " + name);
+    const auto* entry=pak.find(name);
+    if (!entry) throw std::runtime_error("Missing asset: " + name);
+    require(entry->size < 256*1024*1024);
+    return pak.read(*entry);
 }
 }
 

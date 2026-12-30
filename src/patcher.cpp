@@ -24,7 +24,6 @@ namespace {
 constexpr char marker[]="WarhammerBoltgunMount.json";
 constexpr char list[]="BoltgunHorde : 1";
 constexpr char shipping[]="9C0E3A8604362D33C911A07BE2F64241C76F608D683526B75965C8BB71E661FB";
-constexpr char loaderHash[]="1683F2F24E06AF25B309AEF22AE9D01B49C2FA0FD1604F2F83587ADEE4ED18FC";
 constexpr char proxyHash[]="E051C3EAC03F01D9DA907E62EDF0CAB5E6C64109B9CD570248D15C85F4CEC06C";
 const std::array<std::string,9> names={
     "UE4SS.dll","UE4SS-settings.ini","LICENSE","Mods/shared/UEHelpers/UEHelpers.lua",
@@ -95,7 +94,7 @@ std::string manifest(const Hashes& hashes) {
     return out.str();
 }
 void verifyDlls(const Hashes& h) {
-    check(h.at("UE4SS.dll")==loaderHash && h.at("dwmapi.dll")==proxyHash,
+    check(h.at("UE4SS.dll")==bg::loaderHash && h.at("dwmapi.dll")==proxyHash,
           "This patch requires the tested UE4SS build.");
 }
 Hashes installed(const fs::path& bin) {

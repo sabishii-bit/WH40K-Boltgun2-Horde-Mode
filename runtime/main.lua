@@ -41,6 +41,26 @@ local function deliver(s,p)
 end
 -- Above the highest host-level colliders in the full arena footprint.
 local Z=120000
+local bridge=[[ue4ss\Mods\BoltgunHorde\HordeReader.dll]]
+local importMap,importSection
+-- UE4SS reads strings up to the first NUL. Escape only at the native call.
+local escapes={["\0"]="\1\1",["\1"]="\1\2"}
+local function quote(data) return (data:gsub("[\0\1]",escapes)) end
+local function byteArray(data)
+    if #data<=512*1024 then return {data:byte(1,-1)} end
+    local values={}
+    for j=1,#data do values[j]=data:byte(j) end
+    return values
+end
+local function texture(lib,w,buf)
+    if importMap and valid(w) then
+        local image=importMap(w:GetAddress(),quote(buf))
+        if valid(image) then return image end
+        importMap=nil
+        log("Using Lua texture imports")
+    end
+    return lib:ImportBufferAsTexture2D(w,byteArray(buf))
+end
 
 -- A dedicated overlay keeps the five game-clock ticks independent of the
 -- sequel's pickup and campaign notification queue.
@@ -64,9 +84,7 @@ local function overlay(w,widget)
     end
     local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
     local function image(i,x,y,width,height,align)
-        local bytes={}
-        for j=1,#art[i] do bytes[j]=art[i]:byte(j) end
-        local tex=lib:ImportBufferAsTexture2D(w,bytes)
+        local tex=texture(lib,w,art[i])
         assert(valid(tex),"Missing HUD image "..i)
         local a=make("Image")
         a:SetBrushFromTexture(tex,false)
@@ -161,7 +179,7 @@ end
 
 -- Direct, windowless launch. The reader exposes only these local pipes.
 local function reader(which)
-    local start=assert(package.loadlib([[ue4ss\Mods\BoltgunHorde\HordeReader.dll]],"open_"..which))
+    local start=assert(package.loadlib(bridge,"open_"..which))
     assert(start(true),"Cannot start "..which.." reader")
     local path=[[\\.\pipe\BoltgunHorde-]]..which
     return assert(io.open(path,which=="effects" and "r+b" or "rb"))
@@ -214,10 +232,8 @@ local function actorTexture(w,id)
     local data=sourceActor
     if valid(data.cache[id]) then return data.cache[id] end
     local buf=assert(data.images[id])
-    local values={}
-    for j=1,#buf do values[j]=buf:byte(j) end
     local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
-    local tex=lib:ImportBufferAsTexture2D(w,values)
+    local tex=texture(lib,w,buf)
     assert(valid(tex),"Could not import boss frame")
     data.cache[id]=tex
     return tex
@@ -349,8 +365,10 @@ local function actorFailure(a,err)
 end
 local function render(w)
     local file=reader("scene")
+    importMap=package.loadlib(bridge,"import_map")
+    importSection=package.loadlib(bridge,"import_section")
     local bytes,word=stream(file)
-    assert(word()==0x344d4742,"Bad scene header")
+    assert(word()==0x354d4742,"Incompatible scene reader. Update the Horde mod.")
     doors,labels={},{}
     local count=word()
     assert(count>0 and count<=256)
@@ -360,57 +378,92 @@ local function render(w)
     end
     log("Loaded "..count.." local HUD strings")
     for i=1,11 do art[i]=bytes(word()) end
-    local meshes=word()
-    local imgCount=word()
-    assert(meshes<=1000 and imgCount<=1000)
-    local mid={}
+    local meshes,imgCount,materialCount=word(),word(),word()
+    assert(meshes<=1000 and imgCount<=1000 and materialCount<=2000)
+    local mid,images={},{}
     local host=StaticFindObject("/Script/Engine.StaticMeshActor")
     local proc=StaticFindObject("/Script/ProceduralMeshComponent.ProceduralMeshComponent")
-    local artist=load("/Game/SA/Art/Environments/Themes/Generic/Materials/MI_Industrial_Tiling_A.MI_Industrial_Tiling_A")
+    local dir="/Game/SA/Art/Environments/Themes/Generic/Materials/"
+    local artist=load(dir.."MI_Industrial_Tiling_A.MI_Industrial_Tiling_A")
+    local luminous=load(dir.."MI_Industrial_Tiling_B_EM_Orange.MI_Industrial_Tiling_B_EM_Orange")
+    local flat=load("/Game/SA/Art/Utility/Textures/T_Flat_n.T_Flat_N")
     local library=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
-    local parameter=FName("BC")
     local cube=load("/Engine/BasicShapes/Cube.Cube")
     for i=1,imgCount do
+        local id=word()
         local buffer=bytes(word())
-        local values={}
-        for j=1,#buffer do values[j]=buffer:byte(j) end
-        local image=library:ImportBufferAsTexture2D(w,values)
+        local image=texture(library,w,buffer)
         assert(valid(image),"Texture import failed at "..i)
+        images[id]=image
+        if not importMap and i%8==0 then collectgarbage("collect") end
+    end
+    local lit=0
+    for i=1,materialCount do
+        local id,bc,normal,mask=word(),word(),word(),word()
+        local r,g,b,a,er,eg,eb,ea,rough=string.unpack("<fffffffff",bytes(36))
+        local glow=mask~=0 and math.max(er,eg,eb)>0
+        -- Keep one reference per variant even while creating the first meshes.
         local holder=w:SpawnActor(host,{X=0,Y=0,Z=Z-5000},rot())
         local comp=holder.StaticMeshComponent
         comp:SetMobility(2)
         comp:SetVisibility(false,false)
         comp:SetStaticMesh(cube)
         comp:SetCollisionEnabled(0)
-        local dyn=comp:CreateDynamicMaterialInstance(0,artist,FName("None"))
+        local dyn=comp:CreateDynamicMaterialInstance(0,glow and luminous or artist,FName("None"))
         assert(valid(dyn),"Failed to create dynamic material")
-        dyn:SetTextureParameterValue(parameter,image)
-        local bound=dyn:K2_GetTextureParameterValue(parameter)
-        assert(valid(bound) and bound:GetAddress()==image:GetAddress(),"Material did not retain the texture")
-        mid[i]=dyn
+        local function bind(name,index)
+            if index==0 then return end
+            local image=images[index]
+            local key=FName(name)
+            dyn:SetTextureParameterValue(key,image)
+            local bound=dyn:K2_GetTextureParameterValue(key)
+            assert(valid(bound) and bound:GetAddress()==image:GetAddress(),"Bad "..name.." texture binding")
+        end
+        bind("BC",bc)
+        bind("Normal",normal)
+        if normal==0 and glow then dyn:SetTextureParameterValue(FName("Normal"),flat) end
+        bind("OEH",mask)
+        dyn:SetVectorParameterValue(FName("Tint"),{R=r,G=g,B=b,A=a})
+        dyn:SetScalarParameterValue(FName("Roughness"),rough)
+        if glow then
+            -- Preserve hue but limit the hottest trim in the sequel's bloom pass.
+            local scale=math.min(1,50/math.max(er,eg,eb))
+            dyn:SetVectorParameterValue(FName("Emissive Colour"),{R=er*scale,G=eg*scale,B=eb*scale,A=ea})
+            lit=lit+1
+        end
+        mid[id]=dyn
     end
-    log("Verified "..imgCount.." texture bindings")
+    log(("Bound %d maps, %d material variants (%d emissive)"):format(imgCount,materialCount,lit))
     local origin={Translation={X=0,Y=0,Z=0},Rotation={X=0,Y=0,Z=0,W=1},Scale3D={X=1,Y=1,Z=1}}
-    local total,allocated,solids=0,0,0
+    local total,solids,sections,built,submitted=0,0,0,0,0
     local profile=FName("BlockAll")
-    collectgarbage("collect")
-    collectgarbage("stop")
-    for i=1,meshes do
-        local kind,pic,n,k,instances=word(),word(),word(),word(),word()
-        local raw=bytes(n*32)
-        local indexData=bytes(k*4)
-        for j=1,instances do
+    -- Keep culling and collision local. Only identical source mesh/material
+    -- variants can share a component. Doors always get their own movable one.
+    local function readGroups(count,limit)
+        local cells,groups={},{}
+        for j=1,count do
             local x,y,z,pi,ya,ro,sx,sy,sz,id=string.unpack("<fffffffffI4",bytes(40))
-            local start,finish
+            local key=string.pack("<iii",math.floor(x/1920),math.floor(y/1920),math.floor(z/1920))
+            local g=cells[key]
+            if id~=0 or not g or #g>=limit then
+                g={x=x,y=y,z=z,id=id}
+                groups[#groups+1]=g
+                if id==0 then cells[key]=g end
+            end
             if id~=0 then
-                start={x,y,z,pi,ya,ro}
-                finish={string.unpack("<ffffff",bytes(24))}
-                -- Moving leaves keep local geometry so the hinge remains at
-                -- the authored pivot. Static geometry uses baked rotation.
+                g.start={x,y,z,pi,ya,ro}
+                g.finish={string.unpack("<ffffff",bytes(24))}
                 pi,ya,ro=0,0,0
             end
-            -- Bake mirrored and non-uniform scales into geometry so Unreal doesn't
-            -- decompose them again when attaching a new child component.
+            g[#g+1]=string.pack("<fffffffff",x-g.x,y-g.y,z-g.z,pi,ya,ro,sx,sy,sz)
+        end
+        return groups
+    end
+    -- Portable fallback for builds without the pinned MSVC loader interface.
+    local function luaSection(m,layer,part,solid,group)
+        local verts,norm,uv,indices,tangents={},{},{},{},{}
+        for _,transform in ipairs(group) do
+            local x,y,z,pi,ya,ro,sx,sy,sz=string.unpack("<fffffffff",transform)
             local cp,sp=math.cos(math.rad(pi)),math.sin(math.rad(pi))
             local cy,syaw=math.cos(math.rad(ya)),math.sin(math.rad(ya))
             local cr,sr=math.cos(math.rad(ro)),math.sin(math.rad(ro))
@@ -419,26 +472,52 @@ local function render(w)
                 local h=cr*v+sr*t
                 return {X=cy*f-syaw*h,Y=syaw*f+cy*h,Z=sp*u+cp*(cr*t-sr*v)}
             end
-            local verts,norm,uv,indices={},{},{},{}
-            for v=1,n do
-                local ax,ay,az,nx,ny,nz,u,t=string.unpack("<ffffffff",raw,1+(v-1)*32)
-                verts[v]=orient(ax*sx,ay*sy,az*sz)
+            local flip=sx*sy*sz<0
+            local base,k=#verts,#indices
+            for v=1,part.n do
+                local ax,ay,az,nx,ny,nz,u,t,tx,ty,tz,sign=string.unpack("<ffffffffffff",part.raw,1+(v-1)*48)
+                local pt=orient(ax*sx,ay*sy,az*sz)
+                pt.X,pt.Y,pt.Z=pt.X+x,pt.Y+y,pt.Z+z
+                verts[base+v]=pt
+                -- Normals use inverse scale. Tangents transform with the
+                -- surface and reverse their handedness on mirrored actors.
                 nx,ny,nz=nx/sx,ny/sy,nz/sz
                 local length=math.max(1e-8,math.sqrt(nx*nx+ny*ny+nz*nz))
-                norm[v]=orient(nx/length,ny/length,nz/length)
-                uv[v]={X=u,Y=t}
+                norm[base+v]=orient(nx/length,ny/length,nz/length)
+                tx,ty,tz=tx*sx,ty*sy,tz*sz
+                length=math.max(1e-8,math.sqrt(tx*tx+ty*ty+tz*tz))
+                tangents[base+v]={TangentX=orient(tx/length,ty/length,tz/length),bFlipTangentY=(sign<0)~=flip}
+                uv[base+v]={X=u,Y=t}
             end
-            local flip=sx*sy*sz<0
-            for v=1,k,3 do
-                local r,s,t=string.unpack("<I4I4I4",indexData,1+(v-1)*4)
-                indices[v],indices[v+1],indices[v+2]=r,flip and t or s,flip and s or t
+            for v=1,part.k,3 do
+                local r,s,t=string.unpack("<I4I4I4",part.indices,1+(v-1)*4)
+                indices[k+v],indices[k+v+1],indices[k+v+2]=base+r,base+(flip and t or s),base+(flip and s or t)
             end
+        end
+        m:CreateMeshSection(layer-1,verts,indices,norm,uv,{},tangents,solid)
+    end
+    collectgarbage("collect")
+    for i=1,meshes do
+        local kind,sectionCount,instances=word(),word(),word()
+        local parts,limit={},64
+        for j=1,sectionCount do
+            local material,n,k=word(),word(),word()
+            local part={material=assert(mid[material]),n=n,k=k,raw=bytes(n*48),indices=bytes(k*4)}
+            limit=math.min(limit,math.max(1,24000//n))
+            if importSection then
+                part.vertices,part.triangles=quote(part.raw),quote(part.indices)
+            end
+            parts[j]=part
+        end
+        for _,g in ipairs(readGroups(instances,limit)) do
+            local x,y,z,id,start,finish=g.x,g.y,g.z,g.id,g.start,g.finish
             local angle=start and {Pitch=start[4],Yaw=start[5],Roll=start[6]} or rot()
             local a=w:SpawnActor(host,{X=x,Y=y,Z=z+Z},angle)
             a.StaticMeshComponent:SetMobility(2)
             a.StaticMeshComponent:SetCollisionEnabled(0)
             local m=a:AddComponentByClass(proc,false,origin,false)
-            local solid=kind~=0 or id~=0
+            assert(valid(m),"Failed to create mesh component")
+            local solid=(kind&1)~=0 or id~=0
             if start then
                 assert(not doors[id],"Duplicate door "..id)
                 m:SetMobility(2)
@@ -446,29 +525,40 @@ local function render(w)
             end
             if solid then
                 m:SetCollisionProfileName(profile,true)
-                solids=solids+1
+                solids=solids+#g
             else
                 m:SetCollisionEnabled(0)
             end
-            m:SetCastShadow(solid)
-            m:CreateMeshSection(0,verts,indices,norm,uv,{},{},solid)
-            m:SetMaterial(0,mid[pic])
-            allocated=allocated+n
-            if allocated>=12000 then
-                collectgarbage("collect")
-                allocated=0
+            m:SetCastShadow((kind&2)~=0)
+            local transforms=importSection and quote(table.concat(g))
+            for layer,part in ipairs(parts) do
+                if importSection then
+                    local n=importSection(m:GetAddress(),layer-1,solid and 1 or 0,part.vertices,part.triangles,transforms)
+                    if not n then
+                        importSection=nil
+                        log("Using Lua section imports")
+                    else
+                        assert(n==part.n*#g,"Incomplete native section")
+                    end
+                end
+                if not importSection then luaSection(m,layer,part,solid,g) end
+                m:SetMaterial(layer-1,part.material)
+                sections=sections+#g
+                submitted=submitted+1
             end
-            total=total+1
+            total=total+#g
+            built=built+1
         end
         if i%40==0 then log("Mesh group "..i.." of "..meshes) end
     end
-    collectgarbage("restart")
+    log(("Rendered %d material sections in %d components and %d sections (native maps %s, meshes %s)"):
+        format(sections,built,submitted,tostring(importMap~=nil),tostring(importSection~=nil)))
     local ok,result=pcall(actorData,bytes,word)
     sourceActor=ok and result or nil
     if not ok then log("Boss visuals unavailable: "..tostring(result)) end
     file:close()
     log("Rendered "..total.." mesh instances, including "..solids.." collision meshes")
-    assert(total==6446,"Unexpected mesh count")
+    assert(total==6450 and sections==7709,"Unexpected mesh or section count")
     local leaves=0
     for _ in pairs(doors) do leaves=leaves+1 end
     assert(leaves==28,"Unexpected door count")
@@ -531,31 +621,213 @@ local function spawn(w,tag,b,portal)
     s:SpawnEnemy()
     return s
 end
-local function light(w,x,y,z,intensity,radius,cool)
-    local lamp=w:SpawnActor(StaticFindObject("/Script/Engine.PointLight"),{X=x,Y=y,Z=Z+z},rot())
-    assert(valid(lamp),"Point light could not spawn")
+-- Read each source fixture from the level and its Blueprint defaults. Passing
+-- true to SetLightColor converts linear RGB back to the component's sRGB bytes.
+local function fixture(w,d,intensity)
+    local types={point="PointLight",spot="SpotLight",rect="RectLight"}
+    local class=StaticFindObject("/Script/Engine."..types[d.kind])
+    local lamp=w:SpawnActor(class,{X=d.x,Y=d.y,Z=Z+d.z},{Pitch=d.pitch,Yaw=d.yaw,Roll=d.roll})
+    assert(valid(lamp),"Failed to spawn "..d.kind.." fixture")
     local c=lamp.LightComponent
     c:SetMobility(2)
-    c:SetCastShadows(false)
-    c:SetAttenuationRadius(radius)
+    c:SetCastShadows(d.shadow)
+    c:SetIntensityUnits(d.units)
+    c:SetAttenuationRadius(d.radius)
+    if d.draw>0 then
+        c.MaxDrawDistance=d.draw
+        c.MaxDistanceFadeRange=d.fade
+    end
+    if d.kind=="rect" then
+        c:SetSourceWidth(d.width)
+        c:SetSourceHeight(d.height)
+        c:SetBarnDoorAngle(d.barnAngle)
+        c:SetBarnDoorLength(d.barnLength)
+    else
+        c:SetSourceRadius(d.source)
+        c:SetSourceLength(d.length)
+        if not d.inverse then
+            c.bUseInverseSquaredFalloff=false
+            c.LightFalloffExponent=d.falloff
+        end
+        if d.kind=="spot" then
+            c:SetOuterConeAngle(d.outer)
+            c:SetInnerConeAngle(d.inner)
+        end
+    end
+    if d.temperature>0 then
+        c:SetUseTemperature(true)
+        c:SetTemperature(d.temperature)
+    end
+    c:SetLightColor({R=d.r,G=d.g,B=d.b,A=1},true)
+    c:SetIndirectLightingIntensity(d.indirect)
     c:SetIntensity(intensity)
-    c:SetLightColor(cool and {R=.45,G=.68,B=1,A=1} or {R=1,G=.62,B=.32,A=1},false)
-    return lamp
-end
-local function illuminate(w)
-    for i=0,6 do
-        for j=0,5 do
-            light(w,3600+i*2450,2450-j*2200,740,38000,3050,(i+j)%3==1)
-        end
-    end
-    for i=0,4 do
-        for j=0,3 do
-            light(w,4800+i*3200,2100-j*3000,2840,50000,3650,(i+j)%2==1)
-        end
-    end
-    log("Arena lights ready")
+    return c
 end
 
+local function beams(w)
+    -- These sequel meshes retain the source UVs, pivots and per-vertex
+    -- opacity gradient. The native beam material also provides depth fade.
+    local host=StaticFindObject("/Script/Engine.StaticMeshActor")
+    local base=load("/Game/SA/Art/FX/GenericMaterials/MaterialInstances/MI_GodRayMeshTubeBlue.MI_GodRayMeshTubeBlue")
+    local count=0
+    for _,group in ipairs(arena.shafts) do
+        local path="/Game/SA/Art/FX/Meshes/"..group.mesh.."."..group.mesh
+        local mesh=load(path)
+        local material
+        for _,b in ipairs(group.points) do
+            local a=w:SpawnActor(host,pos(b),{Pitch=b[4],Yaw=b[5],Roll=b[6]})
+            local c=a.StaticMeshComponent
+            c:SetMobility(2)
+            c:SetCollisionEnabled(0)
+            c:SetCastShadow(false)
+            c:SetStaticMesh(mesh)
+            c:SetWorldScale3D({X=b[7],Y=b[8],Z=b[9]})
+            if not material then
+                material=c:CreateDynamicMaterialInstance(0,base,FName("None"))
+                for key,value in pairs(group.params) do
+                    if key=="color" then material:SetVectorParameterValue(FName("Colour"),value)
+                    else material:SetScalarParameterValue(FName(key),value) end
+                end
+            end
+            c:SetMaterial(0,material)
+            count=count+1
+        end
+    end
+    log("Mounted "..count.." non-colliding light shafts")
+end
+
+local function ambient(w)
+    -- The original unbound volume supplies diffuse fill separately from
+    -- the individual light actors. Use a level-local volume so it is
+    -- destroyed on travel without touching campaign or menu settings.
+    local cube=load("/Game/SA/Art/Utility/Textures/T_White_HDR.T_White_HDR")
+    assert(desc(cube):find("TextureCube"),"Missing HDR ambient cubemap")
+    local volume=w:SpawnActor(StaticFindObject("/Script/Engine.PostProcessVolume"),pos(arena.start),rot())
+    assert(valid(volume),"Missing post process volume")
+    volume.bEnabled=false
+    volume.bUnbound=true
+    volume.Priority=7
+    local settings=volume.Settings
+    settings.AmbientCubemap=cube
+    settings.bOverride_AmbientCubemapTint=true
+    settings.AmbientCubemapTint=arena.post.tint
+    for key,value in pairs(arena.post.settings) do
+        settings["bOverride_"..key]=true
+        settings[key]=value
+    end
+    volume.bEnabled=true
+    -- Unreal registers the new volume before its priority can be set.
+    -- The host's unbound outside pass can otherwise overwrite the arena.
+    for _,other in ipairs(FindAllOf("BGPostProcessVolume") or {}) do
+        if valid(other) and other.bUnbound and desc(other):find("HiveCity_C:PersistentLevel.BGPostProcessVolume_Outside",1,true) then
+            other.bEnabled=false
+        end
+    end
+    log(("Ambient RGB %.3f %.3f %.3f, bloom %.2f, occlusion %.2f"):format(
+        settings.AmbientCubemapTint.R,settings.AmbientCubemapTint.G,settings.AmbientCubemapTint.B,
+        settings.BloomIntensity,settings.AmbientOcclusionIntensity))
+end
+
+-- Procedural surfaces can't use a UE4 lightmap resource. Approximate the
+-- diffuse component with broad, non-specular sources. These are estimates
+-- of reflected light and should not cast a second set of shadows.
+local function bounce(w)
+    for _,d in ipairs(arena.bounce) do
+        local peak=math.max(d.r,d.g,d.b)
+        if peak>0 then
+            local lamp=w:SpawnActor(StaticFindObject("/Script/Engine.PointLight"),
+                {X=d.x,Y=d.y,Z=d.z+Z},rot())
+            local c=lamp.LightComponent
+            c:SetMobility(2)
+            c:SetCastShadows(false)
+            c.bUseInverseSquaredFalloff=false
+            c.LightFalloffExponent=2
+            c.SpecularScale=0
+            c:SetAttenuationRadius(2400)
+            c:SetLightColor({R=d.r/peak,G=d.g/peak,B=d.b/peak,A=1},true)
+            c:SetIndirectLightingIntensity(0)
+            c:SetIntensity(math.min(.7,math.pi*peak))
+        end
+    end
+    log("Lightmap fill regions: "..#arena.bounce)
+end
+
+local function purgeBarrier(w)
+    local b=arena.barrier
+    local plane=load("/Game/SA/Art/Environments/Themes/Generic/Meshes/SM_Plane_Center.SM_Plane_Center")
+    local field=load("/Game/SA/Art/FX/Environment/Props/Materials/MI_FX_PurgeDoor.MI_FX_PurgeDoor")
+    local barrier=w:SpawnActor(StaticFindObject("/Script/Engine.StaticMeshActor"),pos(b),
+        {Pitch=0,Yaw=b[4],Roll=180})
+    local c=barrier.StaticMeshComponent
+    c:SetMobility(2)
+    c:SetCollisionEnabled(0)
+    c:SetCastShadow(false)
+    c:SetStaticMesh(plane)
+    c:SetWorldScale3D({X=1,Y=b[5],Z=b[6]})
+    c:SetMaterial(0,field)
+    return c
+end
+local function illuminate(w,owners,s)
+    local shadows,animated=0,{}
+    for _,d in ipairs(arena.lights) do
+        local c=fixture(w,d,d.intensity)
+        if d.barrier then
+            s.barrier=purgeBarrier(w)
+            s.barrierLight=c
+        end
+        if c.CastShadows then shadows=shadows+1 end
+    end
+    for i,d in ipairs(arena.accents) do
+        local index=d.pattern and (i*17)%#d.pattern+1
+        local power=d.intensity*(index and d.pattern[index] or 1)
+        local c=fixture(w,d,power)
+        if index or owners[d.owner] then
+            animated[#animated+1]={data=d,c=c,offset=index and index-1,last=power,prop=owners[d.owner]}
+        end
+    end
+    log(("Arena lights: %d primary, %d shadow casters, %d accents, %d tracked")
+        :format(#arena.lights,shadows,#arena.accents,#animated))
+    local ok,err=pcall(beams,w)
+    if not ok then log("Shafts unavailable: "..tostring(err)) end
+    ok,err=pcall(ambient,w)
+    if not ok then log("Ambient settings unavailable: "..tostring(err)) end
+    ok,err=pcall(bounce,w)
+    if not ok then log("Lightmap fill unavailable: "..tostring(err)) end
+    return animated
+end
+
+-- Advance from the unpaused game clock, with a stable phase per fixture.
+-- Outside the source draw distance there is no need to touch a UE component.
+local function flicker(s,player)
+    if not s.lamps or s.clock<(s.nextLight or 0) then return end
+    s.nextLight=(math.floor(s.clock*10)+1)/10
+    local x,y,z=player.X,player.Y,player.Z-Z
+    for _,lamp in ipairs(s.lamps) do
+        local d=lamp.data
+        local dx,dy,dz=d.x-x,d.y-y,d.z-z
+        if lamp.prop and (not valid(lamp.prop) or lamp.prop.bHidden) then
+            if valid(lamp.c) then lamp.c:SetVisibility(false,false) end
+            lamp.prop,lamp.offset=nil,nil
+        elseif lamp.offset and (d.draw==0 or dx*dx+dy*dy+dz*dz<d.draw*d.draw) then
+            local step=math.floor(s.clock/d.rate)+lamp.offset
+            local power=d.intensity*d.pattern[1+step%#d.pattern]
+            if power~=lamp.last and valid(lamp.c) then
+                lamp.c:SetIntensity(power)
+                lamp.last=power
+            end
+        end
+    end
+    -- The sequel retains the basket material but has no hanging prop class.
+    -- Keep the same upright billboard convention as its native sprite props.
+    for _,basket in ipairs(s.baskets or {}) do
+        local b=basket.point
+        local angle=math.deg(math.atan(y-b[2],x-b[1]))
+        if math.abs(angle-basket.angle)>.5 and valid(basket.actor) then
+            basket.actor:K2_SetActorRotation(rot(angle),true)
+            basket.angle=angle
+        end
+    end
+end
 -- Approximate the old postprocess depth ramp with the shipping height fog.
 local function atmosphere(w)
     local f=campaign.fog
@@ -607,9 +879,7 @@ local function prepareCard()
         local backdrop=widget.Backdrop_LevelLoadingImage
         if not valid(backdrop) or not valid(widget.T_SHeader_LevelName) then return end
         local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
-        local bytes={}
-        for i=1,#card.image do bytes[i]=card.image:byte(i) end
-        local tex=lib:ImportBufferAsTexture2D(widget,bytes)
+        local tex=lib:ImportBufferAsTexture2D(widget,byteArray(card.image))
         assert(valid(tex),"Could not bind the Horde card")
         backdrop:SetBrushFromTexture(tex,false)
         widget.T_Header_PlanetName:SetText(FText(card.mode))
@@ -750,6 +1020,41 @@ local function guardPause()
         if active(pause) then layoutPause(pause) end
     end
 end
+local session
+local deathUI=uiRoot.."Death/WB_Death.WB_Death_C"
+local restartEvent="BndEvt__WB_Death_Button_RestartLevel_K2Node_ComponentBoundEvent_5_CommonButtonBaseClicked__DelegateSignature"
+local deathHook=false
+local function layoutDeath(widget)
+    if not session or not suspended then return end
+    hideCampaignWidget(widget.Button_LoadLastSave,true)
+    local button=widget.Button_RestartLevel
+    if valid(button) and active(widget) and session.deathMenu~=widget:GetAddress() then
+        button:SetUserFocus(H.GetPlayerController())
+        session.deathMenu=widget:GetAddress()
+        log("Game Over awaiting selection")
+    end
+end
+local function prepareDeath()
+    if deathHook then return end
+    load(deathUI)
+    RegisterHook(deathUI..":Construct",function(ctx)
+        if not suspended or not session then return end
+        local ok,err=pcall(layoutDeath,ctx:get())
+        if not ok then log("Game Over layout: "..tostring(err)) end
+    end)
+    RegisterHook(deathUI..":"..restartEvent,function(ctx)
+        if phase~="defeated" or not session or not suspended then return end
+        if session.deathMenu and ctx:get():GetAddress()~=session.deathMenu then return end
+        -- The button already calls RestartCurrentLevel. Keep campaign saves
+        -- suspended across travel and let the new pawn start a fresh round.
+        log("Restarting Horde as "..selected.." difficulty "..level)
+        travelWorld=session.world
+        travelAt=H.GetGameplayStatics():GetRealTimeSeconds(H.GetWorld())
+        session,sourceActor,cardAddress=nil,nil,nil
+        phase="loading"
+    end)
+    deathHook=true
+end
 local hooked=false
 local enabled
 local function installMenu()
@@ -816,6 +1121,7 @@ local function frontend(w)
         if not ok then log("Loading card unavailable: "..tostring(err)) end
         ok,err=pcall(preparePause)
         if not ok then log("Using pause activation fallback: "..tostring(err)) end
+        prepareDeath()
         phase="loading"
         travelWorld=w:GetAddress()
         travelAt=H.GetGameplayStatics():GetRealTimeSeconds(w)
@@ -828,21 +1134,20 @@ local function frontend(w)
     end
 end
 
-local session
 -- The original map starts one purge at the beginning of the session.
 -- Use the sequel's own sound bank and music manager for its native cues.
-local function soundLibrary()
+local function commonLibrary()
     return StaticFindObject("/Script/Boltgun.Default__BGCommonUtilityLibrary")
 end
 local function nativeCue(w,name)
-    local cue=soundLibrary():GetSoundCue(w,FName(name))
+    local cue=commonLibrary():GetSoundCue(w,FName(name))
     assert(valid(cue),"Missing sound "..name)
     local a=H.GetGameplayStatics():SpawnSound2D(w,cue,1,1,0,nil,false,true)
     assert(valid(a) and a:IsPlaying(),"Unable to play "..name)
     log("Playing "..name)
 end
 local function music(w,key)
-    local lib=soundLibrary()
+    local lib=commonLibrary()
     local name=FName(key)
     assert(valid(lib:GetSoundCue(w,name)),"Unavailable music "..key)
     lib:TriggerSpecificMusic(w,name,true)
@@ -896,7 +1201,7 @@ local function stopAudio(s,w)
     closeEffects(s)
     if s and s.music and valid(w) and s.world==w:GetAddress() then
         s.music=nil
-        protect(function() soundLibrary():ClearMusicTriggers(w,true) end)
+        protect(function() commonLibrary():ClearMusicTriggers(w,true) end)
     end
 end
 local function eventAudio(s,w,event)
@@ -919,7 +1224,7 @@ local function eventAudio(s,w,event)
     elseif event=="complete" then
         protect(nativeCue,w,"PurgeModeStingerComplete_Cue")
         if s.music then
-            protect(function() soundLibrary():ClearMusicTriggers(w,true) end)
+            protect(function() commonLibrary():ClearMusicTriggers(w,true) end)
             s.music=nil
         end
     end
@@ -954,21 +1259,42 @@ end
 -- The shipping navigation mesh belongs to the host map. Build a shared path
 -- back to the player on our own set of connected walkable surfaces.
 local grid={}
-local function cell(x,y) return math.floor(x/640)*1000+math.floor(y/640) end
+local cellSize=640
+local function cell(x,y) return math.floor(x/cellSize)*1000+math.floor(y/cellSize) end
 for i,n in ipairs(arena.nodes) do
     local k=cell(n[1],n[2])
     grid[k]=grid[k] or {}
     table.insert(grid[k],i)
 end
+local cellOrder={0,-1,1}
 local function nearest(p,hops,offset)
-    local key=cell(p.X,p.Y)
-    local best,score=nil,math.huge
-    for dx=-1,1 do
-        for dy=-1,1 do
-            for _,i in ipairs(grid[key+dx*1000+dy] or {}) do
-                local a=arena.nodes[i]
-                local d=(p.X-a[1])^2+(p.Y-a[2])^2+2*(p.Z-Z-(offset or 135)-a[3])^2
-                if d<score and (not hops or hops[i]) then score=d best=i end
+    -- A bot's position is a reflected UE vector. Read each coordinate once.
+    local x,y,z=p.X,p.Y,p.Z-Z-(offset or 135)
+    local key=cell(x,y)
+    local fx,fy=x%cellSize,y%cellSize
+    local nodes=arena.nodes
+    local best,score,bestKey=nil,math.huge,math.huge
+    -- Search the current cell first. Distance to the nearest edge or corner
+    -- bounds every candidate in a neighboring cell, regardless of elevation.
+    for _,dx in ipairs(cellOrder) do
+        local u=dx<0 and fx or dx>0 and cellSize-fx or 0
+        if u*u<=score then
+            for _,dy in ipairs(cellOrder) do
+                local k=key+dx*1000+dy
+                local bucket=grid[k]
+                local v=dy<0 and fy or dy>0 and cellSize-fy or 0
+                if bucket and u*u+v*v<=score then
+                    for j=1,#bucket do
+                        local i=bucket[j]
+                        local a=nodes[i]
+                        local vx,vy,vz=x-a[1],y-a[2],z-a[3]
+                        local d=vx*vx+vy*vy+2*vz*vz
+                        -- Ties keep the old column-major order, then insertion order.
+                        if (d<score or (d==score and k<bestKey)) and (not hops or hops[i]) then
+                            best,score,bestKey=i,d,k
+                        end
+                    end
+                end
             end
         end
     end
@@ -1124,10 +1450,21 @@ local function animateEnemy(a,t)
     end
     return false
 end
+-- Both UEHelpers.GetWorld and GetPlayer scan the controller list. Reuse the
+-- active run's controller and read its current pawn each tick. Travel and the
+-- death screen must discover the new world independently.
+local function activeController()
+    if not session or (phase~="playing" and phase~="complete") then return end
+    if valid(session.controller) then return session.controller end
+    local controller=H.GetPlayerController()
+    session.controller=valid(controller) and controller or nil
+    return session.controller
+end
+
 -- Use the current camera, including pitch, zoom and aspect ratio. Keep a
 -- margin around the screen edge for the enemy's body and short camera turns.
 local function currentView(w)
-    local camera=H.GetPlayerController().PlayerCameraManager
+    local camera=(activeController() or H.GetPlayerController()).PlayerCameraManager
     local mathLib=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
     local layout=StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary")
     local viewport=layout:GetViewportSize(w)
@@ -1532,6 +1869,16 @@ local groups={
     first={1,3,4,13}, Red={105,106,113,114,5,9,10}, Purple={109,110,115,116,2,6,7},
     Yellow={107,108,117,118,8}, exit={111,112}, ambull={200}, [1]={12}, [2]={11}}
 local function openDoors(s,key)
+    -- The original exit turns off the field and its light together. The
+    -- two sliding doors provide collision throughout the encounter.
+    if key=="exit" and s.barrier then
+        if valid(s.barrier) then s.barrier:SetVisibility(false,false) end
+        if valid(s.barrierLight) then
+            s.barrierLight:SetIntensity(0)
+            s.barrierLight:SetVisibility(false,false)
+        end
+        s.barrier,s.barrierLight=nil,nil
+    end
     for _,id in ipairs(groups[key] or {}) do
         local d=doors[id]
         if d and not d.opened then
@@ -1630,16 +1977,85 @@ local function trigger(w,b,dir,name)
     a:UpdateVisualsFromState()
     return a
 end
+local function hangBraziers(s,w)
+    local host=StaticFindObject("/Script/Engine.StaticMeshActor")
+    local function mount(mesh,at,rotation,scale)
+        local a=w:SpawnActor(host,at,rotation)
+        local c=a.StaticMeshComponent
+        c:SetMobility(2)
+        c:SetCollisionEnabled(0)
+        c:SetCastShadow(false)
+        c:SetStaticMesh(mesh)
+        c:SetWorldScale3D(scale)
+        return a
+    end
+    local quad=load("/Game/SA/Art/Utility/Meshes/SM_ForwardFacingQuad.SM_ForwardFacingQuad")
+    local material=load("/Game/SA/Art/Environments/SpriteProps/Materials/MI_Sprop_BrazierHanging_A.MI_Sprop_BrazierHanging_A")
+    local fire=load("/Game/SA/Art/FX/Environment/Props/NS_TorchFire.NS_TorchFire")
+    local niagara=StaticFindObject("/Script/Niagara.Default__NiagaraFunctionLibrary")
+    local flames=0
+    for _,b in ipairs(arena.fixtures) do
+        if b[5]=="Hanging" then
+            local center=pos(b,b.center*b[10])
+            local a=mount(quad,center,rot(b[4]),{X=b[8],Y=b.size*b[9],Z=b.size*b[10]})
+            a.StaticMeshComponent:SetMaterial(0,material)
+            s.baskets[#s.baskets+1]={point=b,actor=a,angle=b[4]}
+            -- The three flames on each chandelier share its rectangular
+            -- lights. Only the standalone baskets have a point light.
+            local fx=niagara:SpawnSystemAtLocation(w,fire,pos(b,b.fire*b[10]),rot(b[4]),
+                {X=b[8],Y=b[9],Z=b[10]},true,true,0,false)
+            if valid(fx) then flames=flames+1 end
+        end
+    end
+    local chain=load("/Game/SA/Art/Environments/Themes/Generic/Meshes/Misc/SM_Chain_A.SM_Chain_A")
+    for _,b in ipairs(arena.chains) do
+        -- The crossed chain mesh extends down local -Y. Its 138.24 cm
+        -- texture has a centered 1/8-width opacity mask.
+        local width=b[7]/17.28
+        mount(chain,pos(b),{Pitch=0,Yaw=0,Roll=-90},{X=width,Y=(b[3]-b[6])/138.24,Z=width})
+    end
+    log(("Hanging braziers %d, fires %d, chains %d"):format(#s.baskets,flames,#arena.chains))
+end
+local function fixtureProps(s,w,owners)
+    local light=StaticFindObject("/Script/Engine.PointLightComponent")
+    local candles,piles,muted=0,0,0
+    for _,b in ipairs(arena.fixtures) do
+        if b[5]~="Hanging" then
+            local a=object(w,b,"Art/Environments/SpriteProps/BPs")
+            -- Keep the emissive animation, but use only the source light.
+            -- In particular, grouped candles can share a single light.
+            local extra=a:GetComponentByClass(light)
+            if valid(extra) then
+                extra:SetVisibility(false,false)
+                muted=muted+1
+            end
+            if b[5]=="BP_Candle" then
+                a:SetActorEnableCollision(false)
+                candles=candles+1
+            else
+                owners[b.owner]=a
+                piles=piles+1
+            end
+        end
+    end
+    log(("Mounted %d candles and %d skull piles, suppressed %d extra lights"):format(candles,piles,muted))
+    s.baskets={}
+    hangBraziers(s,w)
+end
 local function props(s,w)
     local barrels,count=0,0
+    local owners={}
     for _,b in ipairs(arena.props) do
         local a=object(w,b,"Art/Environments/SpriteProps/BPs")
+        owners[b.owner]=a
         if a:GetActorEnableCollision() and not a.bHidden then
             count=count+1
             if b[5]:find("ExplosiveBarrel") then barrels=barrels+1 end
         end
     end
     log("Active props "..count.." including "..barrels.." explosive barrels")
+    fixtureProps(s,w,owners)
+    s.lamps=illuminate(w,owners,s)
     for _,b in ipairs(arena.buttons) do
         -- The original SM_SkullE is already rendered. Attach only the target
         -- volume. The sequel's surround would be 2x or 4x normal size here.
@@ -1838,7 +2254,6 @@ end
 local function begin(w,p)
     log("Preparing arena for "..desc(p))
     build(w)
-    illuminate(w)
     local fogOK,fogError=pcall(atmosphere,w)
     if not fogOK then log(fogError) end
     local ok,err=pcall(dry,p)
@@ -1944,6 +2359,7 @@ local function combat(w,p,dt)
         log("After first pickup "..p.WeaponHandlerComponent:GetActiveWeaponType().TagName:ToString())
     end
     deliver(s,p)
+    flicker(s,player)
     presence(s,p,player)
     local update=t-s.last>0.25
     animateDoors(s)
@@ -2010,16 +2426,22 @@ local function combat(w,p,dt)
     -- The source portal queue ticks every .02 seconds. Catch up at most
     -- four requests per Lua update and leave actual arrival jitter to UE5.
     local permits=4
+    local view
     s.spawnAt=math.max(s.spawnAt or t,t-.06)
     while #s.queue>0 and #s.active<64 and t>=s.spawnAt and permits>0 do
         local job=table.remove(s.queue,1)
         local tag=job.tag==sorcerer and campaign.carrier or job.tag
         local fly=tag:find("Screamer") or tag:find("BloatDrone")
         local points=job.boss and arena.boss or (fly and arena.flying or arena.spawns)
-        local ok,view=pcall(currentView,w)
-        if not ok then
-            if not s.reportedView then s.reportedView=true log("Camera unavailable, using portals: "..tostring(view)) end
-            view=nil
+        -- Jobs in this batch share one camera frame, including the fallback
+        -- that treats every point as visible if the view is unavailable.
+        if view==nil then
+            local ok,result=pcall(currentView,w)
+            view=ok and result or false
+            if not ok and not s.reportedView then
+                s.reportedView=true
+                log("Camera unavailable, using portals: "..tostring(result))
+            end
         end
         local preferred=not job.retries and (job.point or (job.ambull and arena.ambull))
         local point,visible
@@ -2057,18 +2479,24 @@ local function back(w)
     phase="returning"
     session=nil
     menu=nil
-    H.GetGameplayStatics():OpenLevel(w,FName("/Game/SA/Maps/3DFrontend/SA_MainMenu_Scene"),true,"")
+    -- EBGMenuTransitionType::FromLevelQuit skips the first-launch intro.
+    commonLibrary():OpenMenuLevel(w,1)
 end
 local traceAt=0
 local lastTime=0
 local function tick()
-    local w=H.GetWorld()
-    if not valid(w) then return end
+    local controller=activeController()
+    local w=controller and controller:GetWorld()
+    if not valid(w) then
+        if controller then session.controller=nil controller=nil end
+        w=H.GetWorld()
+        if not valid(w) then return end
+    end
     local name=w:GetFullName()
     if name:find("SA_MainMenu_Scene") then
         local failed=phase=="loading" and (travelWorld~=w:GetAddress() or
             H.GetGameplayStatics():GetRealTimeSeconds(w)-travelAt>90)
-        if failed or phase=="playing" or phase=="returning" or phase=="complete" then
+        if failed or phase=="playing" or phase=="returning" or phase=="complete" or phase=="defeated" then
             closeEffects(session)
             resumeCampaign()
             session=nil menu=nil phase="idle"
@@ -2080,9 +2508,17 @@ local function tick()
     end
     if phase=="idle" or phase=="returning" then return end
     if not name:find("/HiveCity_C/") then closeEffects(session) return end
-    local p=H.GetPlayer()
+    local p=controller and controller.Pawn or H.GetPlayer()
     local gs=H.GetGameplayStatics()
+    if phase=="defeated" and session and session.world~=w:GetAddress() then
+        -- A native reload can arrive before the widget callback. Only a
+        -- replacement host world can enter this path, never the old corpse.
+        travelWorld,session,sourceActor,cardAddress=session.world,nil,nil,nil
+        phase="loading"
+    end
     if phase=="loading" then
+        -- A native restart spends several ticks in the old, paused arena.
+        if travelWorld==w:GetAddress() then return end
         if not valid(p) or p:IsDead() then
             if gs:GetRealTimeSeconds(w)>90 then back(w) end
             return
@@ -2097,29 +2533,42 @@ local function tick()
         back(w)
         return
     end
-    syncAudio(session,gs:IsGamePaused(w))
-    if gs:IsGamePaused(w) then
+    -- WB_Death pauses game time. Leave the choice to its native buttons,
+    -- regardless of how long the screen is open or when the pawn disappears.
+    local current=valid(p) and p:GetAddress()==session.player
+    if phase=="defeated" or not current or p:IsDead() then
+        session.controller=nil
+        -- Losing possession briefly is not itself a death.
         local real=gs:GetRealTimeSeconds(w)
-        if real>=(session.pauseCheck or 0) then
-            session.pauseCheck=real+.15
-            guardPause()
+        local screen
+        if real>=(session.deathCheck or 0) then
+            session.deathCheck=real+.15
+            for _,widget in ipairs(FindAllOf("WB_Death_C") or {}) do
+                if active(widget) then screen=widget break end
+            end
         end
-    end
-    -- The native death screen can pause world time immediately. Resolve
-    -- pawn loss before throttling, and use the real-time world clock here.
-    if session.deadline or not valid(p) or p:GetAddress()~=session.player or p:IsDead() then
-        local real=gs:GetRealTimeSeconds(w)
-        if not session.deadline then
-            session.deadline=real+4
+        if phase~="defeated" then
+            if not current and not screen then return end
+            phase="defeated"
             stopAudio(session,w)
-            if valid(p) and p:GetAddress()==session.player then
+            if current then
                 messages={}
                 notify(label("EndFail"),label("RoundReached").." "..session.index)
                 session.checkHUD=0
                 deliver(session,p)
             end
-        elseif real>=session.deadline then back(w) end
+        end
+        if screen then layoutDeath(screen) end
         return
+    end
+    local paused=gs:IsGamePaused(w)
+    syncAudio(session,paused)
+    if paused then
+        local real=gs:GetRealTimeSeconds(w)
+        if real>=(session.pauseCheck or 0) then
+            session.pauseCheck=real+.15
+            guardPause()
+        end
     end
     local now=gs:GetTimeSeconds(w)
     if now>traceAt then
@@ -2130,7 +2579,7 @@ local function tick()
         end
     end
     if now-lastTime<.06 and now>=lastTime then
-        if now>lastTime and not gs:IsGamePaused(w) then
+        if now>lastTime and not paused then
             if next(session.moving) then animateDoors(session,session.clock+now-lastTime) end
             steer(session)
         end
@@ -2138,7 +2587,7 @@ local function tick()
     end
     local dt=math.max(0,math.min(.2,now-lastTime))
     lastTime=now
-    if phase=="complete" and not gs:IsGamePaused(w) then
+    if phase=="complete" and not paused then
         local loc=p:K2_GetActorLocation()
         if not session.exitAt and near(loc,{22100,-2240,1920},550) then
             notify(label("EndSuccess"),label("RoundReached").." "..session.index)
@@ -2150,7 +2599,7 @@ local function tick()
         deliver(session,p)
         if session.exitAt and session.clock>=session.exitAt then back(w) return end
     end
-    if not gs:IsGamePaused(w) and dt>0 then
+    if not paused and dt>0 then
         combat(w,p,dt)
         steer(session)
         if session.samples>=12 then

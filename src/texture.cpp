@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -73,7 +74,7 @@ public:
                                            nullptr,shader.GetAddressOf()));
     }
 
-    Texture unpack(Bytes source,UINT w,UINT h,DXGI_FORMAT format,UINT pitch) {
+    Texture unpack(Bytes source,UINT w,UINT h,DXGI_FORMAT format,UINT pitch,UINT maxSide) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=w;
         desc.Height=h;
@@ -87,12 +88,12 @@ public:
         ComPtr<ID3D11UnorderedAccessView> target;
         verify(device->CreateTexture2D(&desc,&initial,input.GetAddressOf()));
         verify(device->CreateShaderResourceView(input.Get(),nullptr,view.GetAddressOf()));
-        // A few non-streaming textures have only one, larger-than-256 mip.
+        // A few non-streaming textures only have one large mip.
         const auto longest=std::max(w,h);
         // Keep the single-mip 728 x 424 Horde loading card at native size.
-        if (longest>640 && !(w==728 && h==424)) {
-            desc.Width=w=std::max(1u,(w*256+longest/2)/longest);
-            desc.Height=h=std::max(1u,(h*256+longest/2)/longest);
+        if (longest>std::max(640u,maxSide) && !(w==728 && h==424)) {
+            desc.Width=w=std::max(1u,(w*maxSide+longest/2)/longest);
+            desc.Height=h=std::max(1u,(h*maxSide+longest/2)/longest);
         }
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.Usage=D3D11_USAGE_DEFAULT;
@@ -119,22 +120,44 @@ public:
     }
 };
 
-Texture decode(Bytes data,UINT width,UINT height,std::string_view pixelFormat) {
+Texture decode(Bytes data,UINT width,UINT height,std::string_view pixelFormat,UINT maxSide) {
+    if (pixelFormat=="PF_G8") {
+        // The industrial trim pack includes one grayscale mask. Match UE's
+        // grayscale sampler instead of assuming a block-compressed image.
+        check(data.size()==size_t(width)*height);
+        Texture result{width,height,std::vector<uint8_t>(data.size()*4,255)};
+        for (size_t i=0;i<data.size();++i)
+            result.rgba[i*4]=result.rgba[i*4+1]=result.rgba[i*4+2]=data[i];
+        return result;
+    }
     DXGI_FORMAT format;
     UINT block=16;
     if (pixelFormat=="PF_DXT1") { format=DXGI_FORMAT_BC1_UNORM; block=8; }
     else if (pixelFormat=="PF_DXT5") format=DXGI_FORMAT_BC3_UNORM;
+    else if (pixelFormat=="PF_BC5") format=DXGI_FORMAT_BC5_UNORM;
     else if (pixelFormat=="PF_BC7") format=DXGI_FORMAT_BC7_UNORM;
     else if (pixelFormat=="PF_B8G8R8A8") { format=DXGI_FORMAT_B8G8R8A8_UNORM; block=0; }
     else throw std::runtime_error("Unsupported color format "+std::string(pixelFormat));
     const auto pitch=block ? ((width+3)/4)*block : width*4;
     check(data.size()==pitch*(block ? (height+3)/4 : height));
     thread_local Decoder decoder;
-    return decoder.unpack(data,width,height,format,pitch);
+    auto result=decoder.unpack(data,width,height,format,pitch,maxSide);
+    if (format==DXGI_FORMAT_BC5_UNORM) {
+        // BC5 stores only tangent-space X and Y. The imported RGB texture
+        // also needs a positive Z component for three-channel normal samplers.
+        auto& v=result.rgba;
+        for (size_t i=0;i<v.size();i+=4) {
+            const auto x=v[i]/127.5f-1, y=v[i+1]/127.5f-1;
+            const auto z=std::sqrt(std::max(0.f,1-x*x-y*y));
+            v[i+2]=static_cast<uint8_t>(std::lround((1+z)*127.5f));
+        }
+    }
+    return result;
 }
 } // namespace
 
-Texture read_texture(const Pak& pak,const std::string& fullPath) {
+Texture read_texture(const Pak& pak,const std::string& fullPath,uint32_t maxSide) {
+    check(maxSide && maxSide<=4096);
     check(fullPath.ends_with(".uasset"));
     Package package(pak,fullPath);
     int32_t id=1;
@@ -165,17 +188,39 @@ Texture read_texture(const Pak& pak,const std::string& fullPath) {
         const auto w=read<uint32_t>(d,pos),h=read<uint32_t>(d,pos+4);
         check(w && h && w<=16384 && h<=16384 && read<uint32_t>(d,pos+8)==1);
         pos+=12;
-        if (std::max(w,h)>256 && mip+1<mips) continue;
+        if (std::max(w,h)>maxSide && mip+1<mips) continue;
         check(std::max(w,h)<=4096);
-        if (flags==0x48) return decode(d.subspan(start,bytes),w,h,format);
+        if (flags==0x48) return decode(d.subspan(start,bytes),w,h,format,maxSide);
         const auto bulk=fullPath.substr(0,fullPath.size()-7)+".ubulk";
-        for (const auto& entry:pak.files()) if (entry.path==bulk) {
-            check(offset<=entry.size && bytes<=entry.size-offset);
-            const auto payload=pak.read(entry);
-            return decode(Bytes(payload).subspan(offset,bytes),w,h,format);
-        }
-        throw std::runtime_error("Missing texture data "+bulk);
+        const auto* entry=pak.find(bulk);
+        if (!entry) throw std::runtime_error("Missing texture data "+bulk);
+        check(offset<=entry->size && bytes<=entry->size-offset);
+        const auto payload=pak.read(*entry);
+        return decode(Bytes(payload).subspan(offset,bytes),w,h,format,maxSide);
     }
-    throw std::runtime_error("No cooked color mip <= 256 pixels in "+fullPath);
+    throw std::runtime_error("No cooked texture mip in "+fullPath);
+}
+
+void encode_data_texture(Texture& image,bool repackMask) {
+    static const auto srgb=[] {
+        std::array<uint8_t,256> table{};
+        for (size_t i=0;i<table.size();++i) {
+            const double v=double(i)/255;
+            const double encoded=v<=.0031308 ? v*12.92 : 1.055*std::pow(v,1/2.4)-.055;
+            table[i]=static_cast<uint8_t>(std::lround(255*encoded));
+        }
+        return table;
+    }();
+    auto& pixels=image.rgba;
+    check(pixels.size()%4==0);
+    for (size_t i=0;i<pixels.size();i+=4) {
+        // UE4 roughness/emission/occlusion -> UE5 occlusion/emission/height.
+        // UE5 T_Flat_oeh uses 1 as its neutral height.
+        if (repackMask) {
+            pixels[i]=pixels[i+2];
+            pixels[i+2]=255;
+        }
+        for (size_t j=0;j<3;++j) pixels[i+j]=srgb[pixels[i+j]];
+    }
 }
 } // namespace bg

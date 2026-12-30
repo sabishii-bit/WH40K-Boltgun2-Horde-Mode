@@ -84,6 +84,58 @@ Frame transform(const Package& map, const Fields& fields, int depth=0) {
     return local;
 }
 
+// The six hanging lights inherit their ceiling hardware from the same
+// Blueprint. The map stores the suspended mesh and both cable offsets, but
+// omits the wheel's mesh and transform because they match the template.
+void chandelier_supports(const Pak& pak, const Package& map, const std::vector<int32_t>& owners,
+                          std::vector<Placement>& result) {
+    if (owners.empty()) return;
+    Package bp(pak,"Boltgun/Content/Art/Environments/Kits/IndustrialTech/Models/"
+                   "BP_Chandelier_Industrial_SwingingLights_Braziers_2.uasset");
+    const auto wheel=bp.properties(bp.find("Attachment_GEN_VARIABLE"));
+    const auto wire=bp.properties(bp.find("Cable_GEN_VARIABLE"));
+    const auto mesh=read<int32_t>(field(wheel,"StaticMesh"));
+    const auto path=bp.object(bp.outer(mesh));
+    const auto width=read<float>(field(wire,"CableWidth"));
+    const auto tiling=read<float>(field(wire,"TileMaterial"));
+    const auto materials=field(wire,"OverrideMaterials");
+    const auto material=bp.object(read<int32_t>(materials,4));
+    size_t offset=0;
+    const auto target=bp.tags(field(wire,"AttachEndTo"),offset);
+    const auto endName=bp.fname(field(target,"ComponentProperty"));
+    if (!path.starts_with("/Game/") || path.find("..")!=std::string::npos ||
+        !(width>0 && width<=1000 && tiling>0 && tiling<=1000) || read<uint32_t>(materials)!=1)
+        throw std::runtime_error("Invalid chandelier support defaults");
+
+    for (auto owner:owners) {
+        const auto actor=map.properties(owner);
+        const auto attachment=read<int32_t>(field(actor,"Attachment"));
+        auto top=map.properties(attachment);
+        const auto cable=map.properties(read<int32_t>(field(actor,"Cable")));
+        const auto bottom=map.properties(read<int32_t>(field(actor,endName)));
+        if (read<int32_t>(field(cable,"AttachParent"))!=attachment)
+            throw std::runtime_error("Unexpected chandelier cable attachment");
+        // Inherit only value fields. Object references in the Blueprint
+        // (including the wheel mesh) belong to a different package.
+        for (const auto& p:wheel)
+            if ((p.name=="RelativeLocation" || p.name=="RelativeRotation" || p.name=="RelativeScale3D")
+                && field(top,p.name).empty()) top.push_back(p);
+        const auto mount=transform(map,top);
+        if (field(top,"StaticMesh").empty()) {
+            auto support=mount.placement("mesh",bp.object(mesh));
+            support.inheritedMesh="Boltgun/Content/"+path.substr(6)+".uasset";
+            result.push_back(std::move(support));
+        }
+        // CableComponent stores EndLocation relative to AttachEndTo, not
+        // relative to the wheel. Two chandeliers have lowered mesh pivots.
+        const auto start=mount.point(vector_at(field(cable,"RelativeLocation")));
+        const auto end=transform(map,bottom).point(vector_at(field(cable,"EndLocation")));
+        Placement chain{"chain",material,start.x,start.y,start.z,0,0,0,width*mount.x.length(),tiling,1};
+        chain.end={end.x,end.y,end.z};
+        result.push_back(std::move(chain));
+    }
+}
+
 uint32_t door_id(const std::string& actor) {
     if (actor=="BP_Activatable_Door_Ambull_Secret") return 200;
     if (actor=="BP_Activatable_Container_Door") return 1;
@@ -190,9 +242,14 @@ Placement block(const Placement& p, Bounds bounds) {
 }
 } // namespace
 
+Placement component_transform(const Package& map, const std::vector<Prop>& fields) {
+    return transform(map,fields).placement("","");
+}
+
 std::vector<Placement> placements(const Pak& pak) {
     Package map(pak,arenaPath);
     std::vector<Placement> result;
+    std::vector<int32_t> chandeliers;
     for (std::int32_t i=1; i<=static_cast<std::int32_t>(map.count()); ++i) {
         auto type=map.type(i);
         const bool instanced=type=="InstancedStaticMeshComponent" ||
@@ -217,6 +274,10 @@ std::vector<Placement> placements(const Pak& pak) {
             continue;
         }
         std::string kind;
+        if (type=="BP_Chandelier_Industrial_SwingingLights_Braziers_2_C") {
+            chandeliers.push_back(i);
+            continue;
+        }
         if (type=="PlayerStart") kind="player";
         else if (type=="BP_EncounterSpawnPoint_C") kind="spawn";
         else if (type.starts_with("BP_") && type.ends_with("_C") &&
@@ -233,7 +294,9 @@ std::vector<Placement> placements(const Pak& pak) {
         const auto root=read<int32_t>(field(map.properties(i),"RootComponent"));
         const auto name=(kind=="pickup" || kind=="prop") ? type.substr(0,type.size()-2) : map.object(i);
         result.push_back(transform(map,map.properties(root)).placement(kind,name));
+        if (kind=="prop") result.back().owner=i;
     }
+    chandelier_supports(pak,map,chandeliers,result);
     return result;
 }
 

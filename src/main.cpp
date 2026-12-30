@@ -2,6 +2,9 @@
 #include "encounters.hpp"
 #include "scripts.hpp"
 #include "geometry.hpp"
+#include "lighting.hpp"
+#include "shafts.hpp"
+#include "bounce.hpp"
 #include "navigation.hpp"
 #include "stream.hpp"
 #include "config_paths.hpp"
@@ -28,7 +31,7 @@ void arena(std::ostream& out,const std::vector<bg::Placement>& objects,
         {"BP_PropCables","BP_Scrap_B"},{"BP_PropCasings","BP_Scrap_C"}};
     const std::set<std::string> bosses={"BP_EncounterSpawnPoint12","BP_EncounterSpawnPoint13",
         "BP_EncounterSpawnPoint18","BP_EncounterSpawnPoint20"};
-    out<<std::setprecision(8)<<"local arena={spawns={},flying={},boss={},pickups={},props={},buttons={},switches={}}\n";
+    out<<std::setprecision(8)<<"local arena={spawns={},flying={},boss={},pickups={},props={},buttons={},switches={},chains={}}\n";
     for (const auto& p:blocks) {
         for (auto v:{p.x,p.y,p.z,p.pitch,p.yaw,p.roll,p.sx,p.sy,p.sz})
             if (!std::isfinite(v)) throw std::runtime_error("Nonfinite arena geometry");
@@ -43,6 +46,10 @@ void arena(std::ostream& out,const std::vector<bg::Placement>& objects,
             if (p.name=="BP_EncounterSpawnPoint_AMBULL") out<<"arena.ambull=";
             else out<<"arena."<<key<<"[#arena."<<key<<"+1]=";
             ++spawns;
+        } else if (p.kind=="chain") {
+            out<<"arena.chains[#arena.chains+1]={"<<p.x<<","<<p.y<<","<<p.z<<","
+               <<p.end[0]<<","<<p.end[1]<<","<<p.end[2]<<","<<p.sx<<"}\n";
+            continue;
         } else if (p.kind=="prop") {
             const auto& name=props.at(p.name);
             if (!files.contains("Boltgun2/Content/SA/Art/Environments/SpriteProps/BPs/"+name+".uasset"))
@@ -71,6 +78,7 @@ void arena(std::ostream& out,const std::vector<bg::Placement>& objects,
         if (p.kind=="prop" || p.kind=="button" || p.kind=="switch")
             out<<",'"<<(p.kind=="prop" ? props.at(p.name) : p.name)<<"',"
                <<p.pitch<<","<<p.roll<<","<<p.sx<<","<<p.sy<<","<<p.sz;
+        if (p.kind=="prop") out<<",owner="<<p.owner;
         out<<"}\n";
         if (bosses.contains(p.name)) {
             ++bossPoints;
@@ -141,6 +149,9 @@ int wmain(int argc,wchar_t** argv) try {
     auto objects=bg::placements(pak);
     auto blocks=bg::boxes(pak,objects);
     arena(data,objects,blocks,io);
+    bg::write_lighting(data,pak);
+    bg::write_shafts(data,pak,objects);
+    bg::write_bounce(data,pak,objects);
     bg::write_encounters(data,pak);
     bg::write_navigation(data,blocks,pak,objects);
     std::cout<<objects.size()<<" source placements, "<<blocks.size()<<" structural proxies\n";

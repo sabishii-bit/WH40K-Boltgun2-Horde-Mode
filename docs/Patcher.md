@@ -88,4 +88,20 @@ The tested games use Unreal Engine 4.27.2 (CL 68871) and 5.7.4 (CL 178136). The 
 
 The mod reuses a hidden main-menu button and the normal character and difficulty screens. It loads `HiveCity_C` as a host and builds the arena 120,000 cm above it. `HordeReader.dll` starts the reader without a console. A local named pipe streams the loading card, meshes, textures and HUD text. The reader validates the connecting process ID.
 
+The reader indexes archive paths once per launch. Up to four workers convert images in memory while the game builds the level. The MSVC build passes textures and mesh sections to Unreal through the bundled UE4SS interface. The mod falls back to Lua if the native import is unavailable. No converted assets are saved to disk.
+
+Nearby copies of the same mesh share a component when their materials, shadows and collision settings match. The mod keeps each moving door separate. The game still has to create the host world, upload textures and build collision on each run.
+
 Movement follows the arena graph and accounts for closed doors. The mod uses velocity to update enemy facing and walk animations, yielding to attacks, taunts and flinches. See the [parity review](../tests/Parity.md#final-boss-evidence) for the Sorcerer encounter.
+
+## Arena lighting
+
+The reader combines placed lights with their Blueprint defaults. It also reads the original unbound post-process volume for ambient color, exposure, bloom and ambient occlusion. During Horde runs the mod turns off the host level’s outdoor volume. The replacement volume belongs to the arena world and disappears on level travel.
+
+The original baked lightmaps use UE4 mesh identifiers and UV layouts. The reader estimates reflected light from the high-quality atlases in 49 regions. That preserves broad changes in color and brightness. It cannot reproduce individual baked shadows. Movable lights handle direct shadows in Boltgun 2.
+
+Candles and skull piles use Boltgun 2’s sprite props at the original actor positions. Light positions can differ from the candle bases, especially where several candles share one light. The mod disables the sequel’s extra candle lights. Hanging braziers use the sequel’s basket material and torch flames at the original attachment points. Their chains and baskets are decorative. The exit doors control collision and the purge field disappears when they open.
+
+Each mesh section has its own material. The reader imports color, normal and packed maps up to 512 pixels per side, converts the masks for Boltgun 2 and preserves per-instance tints. The sequel’s material exposes one roughness value per section, so the reader uses the mean of the original roughness channel. The six purple light shafts use the sequel’s beam shader with the original tint, scale and animation speed.
+
+The reader and Lua runtime share the BGM5 scene format. Update them together using **Update mod**. The 1.0.0 reader uses BGM4.

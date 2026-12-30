@@ -147,6 +147,13 @@ Pak::Pak(const std::filesystem::path& pak) : path_(pak) {
         }
     }
     require(entries_.size() == count && dirs.rest.empty(), "incomplete directory index");
+    by_path_.reserve(count);
+    for (const auto& entry : entries_) by_path_.try_emplace(entry.path, &entry);
+}
+
+const Entry* Pak::find(std::string_view path) const {
+    const auto it = by_path_.find(path);
+    return it == by_path_.end() ? nullptr : it->second;
 }
 
 std::vector<std::uint8_t> Pak::read(const Entry& e) const {

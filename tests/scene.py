@@ -19,7 +19,7 @@ def check_scene(pipe):
         assert 0 < length <= 4096
         return read(length).decode("utf-8")
 
-    assert word() == 0x344D4742
+    assert word() == 0x354D4742
     labels = {text(): text() for _ in range(word())}
     for key in ("Level1", "Round", "RoundBegins", "BossRound", "RoundComplete",
                 "Purge", "PurgeComplete", "EndFail", "EndSuccess", "RoundReached"):
@@ -30,20 +30,45 @@ def check_scene(pipe):
     for _ in range(11):
         ui = read(word())
         assert ui.startswith(b"\x89PNG\r\n\x1a\n") and ui[25] == 6
-    groups, images = word(), word()
-    assert groups == 243 and images > 0
+    groups, images, materials = word(), word(), word()
+    assert groups == 341 and images == 218 and materials == 105
+    textures = set()
+    largest = 0
     for _ in range(images):
+        token = word()
+        assert 1 <= token <= images and token not in textures
+        textures.add(token)
         image = read(word())
         assert image.startswith(b"\x89PNG\r\n\x1a\n")
-    total = 0
+        largest = max(largest, *struct.unpack(">II", image[16:24]))
+    assert largest == 512
+    variants = {}
+    for _ in range(materials):
+        token, bc, normal, mask = struct.unpack("<4I", read(16))
+        assert token not in variants and 1 <= token <= materials
+        assert bc in textures and {normal, mask} <= textures | {0}
+        *tint, r, g, b, a, rough = struct.unpack("<9f", read(36))
+        assert all(map(math.isfinite, [*tint, r, g, b, a, rough])) and 0 <= rough <= 1
+        variants[token] = (normal, mask, max(r, g, b) > 0)
+    total = sections = normals = masks = glow = door_sections = shadow_only = 0
     doors = set()
     for _ in range(groups):
-        kind, pic, n, k, count = struct.unpack("<5I", read(20))
-        assert kind in (0, 1) and 1 <= pic <= images
-        assert 0 < n < 524288 and k % 3 == 0 and count > 0
-        read(32*n)
-        assert max(struct.unpack(f"<{k}I", read(4*k))) < n
+        kind, layers, count = struct.unpack("<3I", read(12))
+        assert 0 <= kind <= 3 and 0 < layers <= 1024 and count > 0
+        if kind == 2:
+            shadow_only += count
+        for _ in range(layers):
+            pic, n, k = struct.unpack("<3I", read(12))
+            assert pic in variants and 0 < n < 524288 and k > 0 and k % 3 == 0
+            normal, mask, emissive = variants[pic]
+            normals += count if normal else 0
+            masks += count if mask else 0
+            glow += count if emissive and mask else 0
+            for v in struct.iter_unpack("<12f", read(48*n)):
+                assert all(map(math.isfinite, v)) and v[-1] in (-1, 1)
+            assert max(struct.unpack(f"<{k}I", read(4*k))) < n
         total += count
+        sections += count * layers
         for _ in range(count):
             *transform, door = struct.unpack("<9fI", read(40))
             assert all(map(math.isfinite, transform)) and all(transform[-3:])
@@ -51,7 +76,11 @@ def check_scene(pipe):
                 assert door not in doors
                 assert all(map(math.isfinite, struct.unpack("<6f", read(24))))
                 doors.add(door)
-    assert total == 6446
+                door_sections += layers
+    print(f"Checked {sections} sections, {normals} normal mapped, {masks} masked, {glow} emissive, {door_sections} on doors.")
+    assert total == 6450 and sections == 7709 and door_sections == 125
+    assert shadow_only > 0
+    assert normals == 7548 and masks == 7588 and glow == 99
     assert doors == set(range(1, 14)) | set(range(105, 119)) | {200}
     size, half, radius, hp, speed = struct.unpack("<5f", read(20))
     assert math.isclose(size, 28000 / 52, rel_tol=1e-6)

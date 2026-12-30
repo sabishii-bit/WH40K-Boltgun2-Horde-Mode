@@ -6,7 +6,10 @@
 namespace bg {
 // Local-space, LOD0 render data. Instances share one surface per mesh name.
 struct Surface {
-    struct Vertex { float x, y, z, nx, ny, nz, u, v; };
+    struct Vertex {
+        float x, y, z, nx, ny, nz, u, v;
+        float tx, ty, tz, handedness;
+    };
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
 };

@@ -35,6 +35,72 @@ assert(campaign.countdown == 5, 'unexpected countdown')
 assert(campaign.rounds[12].waves[6].enemies[1].tag==sorcerer)
 assert(campaign.carrier~=sorcerer)
 do
+    local updateCount=0
+    local c={IsValid=function() return true end}
+    function c:SetIntensity(v) self.value=v updateCount=updateCount+1 end
+    assert(#arena.lights==40 and #arena.accents==619)
+    assert(#arena.shafts[1].points==5 and #arena.shafts[2].points==6)
+    assert(#arena.fixtures==674 and #arena.chains==6)
+    local gate=arena.barrier
+    assert(gate[1]==16755 and math.abs(gate[2]+2216.12)<.01 and gate[3]==2368)
+    assert(math.abs(gate[5]*2560-688)<.01 and math.abs(gate[6]*2560-896)<.01)
+    local gateLight=0
+    for _,d in ipairs(arena.lights) do
+        if d.barrier then
+            gateLight=gateLight+1
+            assert(math.abs(d.intensity-66193.828125)<.01)
+        end
+    end
+    assert(gateLight==1)
+    local sources,lit,holders={},{},{}
+    for _,group in ipairs({arena.fixtures,arena.props}) do
+        for _,b in ipairs(group) do
+            assert(b.owner>0 and not sources[b.owner])
+            sources[b.owner]=b
+        end
+    end
+    for _,light in ipairs(arena.accents) do
+        local b=assert(sources[light.owner],"orphaned accent")
+        assert(not lit[light.owner],"duplicate accent")
+        lit[light.owner]=true
+        holders[b[5]]=(holders[b[5]] or 0)+1
+    end
+    assert(holders.BP_Candle==568 and holders.BP_SkullPileCandles_A==12 and holders.BP_SkullPileCandles_B==8)
+    assert(holders.Hanging==9 and holders.BP_Brazier_A==15 and holders.BP_BrazierBarrel_A==2)
+    local sockets={}
+    for _,b in ipairs(arena.fixtures) do
+        if b[5]=="Hanging" then
+            assert(math.abs(b.size-64/45)<.001)
+            if lit[b.owner] then
+                assert(math.abs(b.center-71.652)<.01 and math.abs(b.fire-25.05)<.02)
+            else
+                assert(math.abs(b.center-58.889)<.01 and math.abs(b.fire-13.398)<.01)
+                local site=('%d,%d,%d'):format(math.floor(b[1]),math.floor(b[2]),math.floor(b[3]))
+                assert(not sockets[site],"overlapping chandelier braziers")
+                sockets[site]=true
+            end
+        end
+    end
+    local d=arena.accents[1]
+    local player={X=d.x,Y=d.y,Z=Z+d.z}
+    local s={clock=0,lamps={{data=d,c=c,offset=0}}}
+    flicker(s,player)
+    assert(c.value==d.intensity*d.pattern[1])
+    flicker(s,player)
+    assert(updateCount==1,'flicker advanced during pause')
+    s.clock=d.rate*1.01
+    flicker(s,{X=d.x+d.draw+1,Y=d.y,Z=Z+d.z})
+    assert(updateCount==1,'updated a distant light')
+    s.clock=s.clock+.10
+    flicker(s,player)
+    assert(c.value==d.intensity*d.pattern[2],'nearby flame out of phase')
+    function c:SetVisibility(v) self.visible=v end
+    s.lamps[1].prop={IsValid=function() return false end}
+    s.clock=s.clock+1
+    flicker(s,player)
+    assert(c.visible==false and not s.lamps[1].offset,'light survived destruction of its prop')
+end
+do
     local clip={length=.5,{1,2,3,4,5,6,7,8,untilTime=.25},{9,untilTime=.5}}
     for i=0,7 do assert(frameAt(clip,.1,-45*i)==i+1) end
     assert(frameAt(clip,.25,0)==9 and frameAt(clip,.5,0)==1)
@@ -170,10 +236,38 @@ do
     assert(collected(sp,pos(arena.podium),false))
 end
 
+-- The center-first search must keep the original tie order across cell
+-- boundaries, including negative coordinates and duplicate nodes.
+do
+    local originalNodes,originalGrid=arena.nodes,grid
+    arena.nodes={{-704,0,0},{-576,0,0},{-576,0,0},{-640,-10,100}}
+    grid={[cell(-704,0)]={1},[cell(-576,0)]={2,3},[cell(-640,-10)]={4}}
+    local coords={X=-640,Y=0,Z=Z+135}
+    local reads=0
+    local p=setmetatable({},{__index=function(_,axis)
+        reads=reads+1
+        return coords[axis]
+    end})
+    assert(nearest(p)==1 and reads==3,'cross-cell tie changed or vector read repeatedly')
+    assert(nearest(coords,{[2]=0,[3]=1})==2,'same-cell tie changed')
+    assert(nearest(coords,{[1]=1,[4]=2})==1,'ignored reachable neighboring cell')
+    assert(nearest(coords,{})==nil,'selected an unreachable node')
+    coords.Z=Z+300
+    assert(nearest(coords,nil,200)==4,'wrong floor for spawn search')
+    arena.nodes,grid=originalNodes,originalGrid
+end
+
 -- Check that routes never enter a shut door. Simulate opening each room
 -- and follow every chosen start to the player without jumping floors.
 do
     local nav={clock=1,moving={},cursor=1}
+    local function visibleComponent()
+        return {visible=true,IsValid=function() return true end,
+            SetVisibility=function(self,v) self.visible=v end,
+            SetIntensity=function(self,v) self.power=v end}
+    end
+    local curtain,glow=visibleComponent(),visibleComponent()
+    nav.barrier,nav.barrierLight=curtain,glow
     for _,ids in pairs(groups) do
         for _,id in ipairs(ids) do
             doors[id]={component={SetCollisionEnabled=function() end}}
@@ -189,6 +283,8 @@ do
     end
     for _,key in ipairs({'first','Red','Purple','Yellow','exit'}) do
         openDoors(nav,key)
+        assert(curtain.visible==(key~='exit') and glow.visible==curtain.visible)
+        if key=='exit' then assert(glow.power==0) end
         flow(nav,nearest(player))
         assert(nav.hops[nearest(pos(arena.start,100))], 'spawn disconnected')
         for id,nodes in pairs(arena.gates) do
@@ -297,8 +393,8 @@ session, phase = s, 'playing'
 -- countdown and reward events. No assets or audio device are needed here.
 local audioLog={}
 local function record(k) audioLog[#audioLog+1]=k end
-local oldSoundLib,oldCue,oldMusic,oldStart=soundLibrary,nativeCue,music,startEffects
-soundLibrary=function() return {ClearMusicTriggers=function() record('clear') end} end
+local oldSoundLib,oldCue,oldMusic,oldStart=commonLibrary,nativeCue,music,startEffects
+commonLibrary=function() return {ClearMusicTriggers=function() record('clear') end} end
 nativeCue=function(_,key) record(key) end
 music=function(_,key) record(key) end
 startEffects=function(state)
@@ -406,7 +502,7 @@ assert(phase == 'complete' and not s.waiting and #s.queue == 0)
 assert(normal == 48 and bosses == 4 and rewards == 11 and refills == 11)
 assert(#audioLog==28 and audioLog[27]=='PurgeModeStingerComplete_Cue' and audioLog[28]=='clear')
 s.audio=nil
-soundLibrary,nativeCue,music,startEffects=oldSoundLib,oldCue,oldMusic,oldStart
+commonLibrary,nativeCue,music,startEffects=oldSoundLib,oldCue,oldMusic,oldStart
 assert(s.banner == 'HordeMode_PurgeComplete', 'missing victory notification')
 
 -- The optional secret adds two enemies at the start of each round unless
@@ -448,7 +544,8 @@ def main():
     script = path.read_text(encoding="utf-8")
     lua = LuaRuntime()
     lua.execute(MOCKS)
-    lua.execute(script + "\n" + TEST, name="@generated/main.lua")
+    # A separate function gives the test its own Lua register budget.
+    lua.execute(script + "\nlocal function check()\n" + TEST + "\nend\ncheck()", name="@generated/main.lua")
     print("Passed 12 rounds, 48 normal waves, four simultaneous boss events, 11 intermissions, three key rooms, gated routes and spawn retries.")
 
 

@@ -17,7 +17,7 @@ struct Apartment {
 
 std::vector<uint8_t> png(const Texture& image,bool alpha) {
     using Microsoft::WRL::ComPtr;
-    static Apartment apartment;
+    thread_local Apartment apartment;
     if (!image.width || !image.height || image.width>4096 || image.height>4096 ||
         image.rgba.size()!=size_t(image.width)*image.height*4)
         throw std::runtime_error("Unexpected texture dimensions");

@@ -7,14 +7,20 @@
 #include "package.hpp"
 #include "navigation.hpp"
 #include "stingers.hpp"
+#include <algorithm>
 #include <bit>
+#include <condition_variable>
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <compare>
 #include <string>
+#include <thread>
 #include <windows.h>
 
 namespace bg {
@@ -129,10 +135,35 @@ int stream_arena(std::string_view mode, unsigned long client) {
         if (groups.at(key).size()!=3 || mapping.erase(key)!=1)
             throw std::runtime_error("Unexpected key console layout");
     }
-    std::map<std::string,uint32_t> ids;
-    for (auto& [key,path]:mapping) ids.emplace(path,0);
+    // BGM5: share images across material variants, and sections across instances.
+    // A mesh is still one collision body and one movable door.
+    enum class Role { Color, Normal, Mask, Sprite };
+    std::map<std::pair<std::string,Role>,uint32_t> images;
+    struct Material {
+        uint32_t color,normal,mask;
+        std::array<float,4> tint,glow;
+        float roughness;
+        auto operator<=>(const Material&) const = default;
+    };
+    std::map<Material,uint32_t> bindings;
+    auto texture=[&](const std::string& path,Role role) -> uint32_t {
+        if (path.empty()) return 0;
+        return images.try_emplace({path,role},static_cast<uint32_t>(images.size()+1)).first->second;
+    };
+    auto material=[&](const MaterialSection& section) {
+        auto tint=section.tint;
+        for (size_t i=0;i<3;++i) tint[i]*=section.brightness;
+        const Material key{texture(section.color,Role::Color),texture(section.normal,Role::Normal),
+                           texture(section.mask,Role::Mask),tint,section.glow,section.roughness};
+        return bindings.try_emplace(key,static_cast<uint32_t>(bindings.size()+1)).first->second;
+    };
+    uint32_t batches=0;
+    for (const auto& [name,variants]:mapping) for (const auto& batch:variants) {
+        ++batches;
+        for (const auto& section:batch.sections) material(section);
+    }
     const auto labels=messages(pak);
-    word(0x344d4742);
+    word(0x354d4742);
     word(static_cast<uint32_t>(labels.size()));
     for (const auto& [key,value]:labels) { text(key); text(value); }
     const std::string ui="Boltgun/Content/UserInterface/_DLC/";
@@ -145,36 +176,124 @@ int stream_arena(std::string_view mode, unsigned long client) {
     };
     for (auto key:{"Backing","Frame_TOP","Frame_BOTTOM"}) image(stats+key);
     for (auto key:{"Plate","BossPlate","BloodFrame","01","02","03","04","05"}) image(timer+key);
-    word(static_cast<uint32_t>(mapping.size()));
-    word(static_cast<uint32_t>(ids.size()));
-    uint32_t id=0;
-    for (auto& [path,tex]:ids) {
-        tex=++id;
-        auto bytes=png(read_texture(pak,path));
+    word(batches);
+    word(static_cast<uint32_t>(images.size()));
+    word(static_cast<uint32_t>(bindings.size()));
+    // Keep optional boss errors at the tail of the stream so a missing
+    // animation cannot prevent the arena from loading.
+    ActorArt art;
+    std::exception_ptr bossError;
+    try { art=boss_art(pak); }
+    catch (...) { bossError=std::current_exception(); }
+    struct Image {
+        const std::string& path;
+        Role role;
+        uint32_t id;
+        std::promise<std::vector<uint8_t>> ready{};
+    };
+    std::vector<Image> jobs;
+    jobs.reserve(images.size()+art.textures.size());
+    for (const auto& [key,id]:images) jobs.push_back({key.first,key.second,id});
+    for (const auto& [path,id]:art.textures) jobs.push_back({path,Role::Sprite,id});
+    std::vector<float> roughness(images.size()+1,1.f);
+    auto convert=[&](const Image& job) {
+        if (job.role==Role::Sprite) {
+            const auto data=read_texture(pak,job.path);
+            if (data.width!=256 || data.height!=256) throw std::runtime_error("Unexpected sprite size "+job.path);
+            return png(data,true);
+        }
+        auto pixels=read_texture(pak,job.path,512);
+        if (job.role==Role::Mask) {
+            // The sequel exposes roughness as a scalar. Preserve the mean
+            // of the source surface's roughness channel before repacking.
+            uint64_t sum=0;
+            for (size_t i=0;i<pixels.rgba.size();i+=4) sum+=pixels.rgba[i];
+            roughness[job.id]=static_cast<float>(sum)/(255.f*pixels.width*pixels.height);
+        }
+        if (job.role!=Role::Color) encode_data_texture(pixels,job.role==Role::Mask);
+        return png(pixels);
+    };
+    // Only the calling thread writes the pipe. Limit lookahead while UE
+    // imports large maps, then prepare the bounded 256x256 sprite set during
+    // mesh construction. A closed pipe stops and joins even waiting workers.
+    std::mutex lock;
+    std::condition_variable_any wake;
+    size_t next=0,limit=images.empty() ? jobs.size() : 16;
+    std::vector<std::jthread> workers;
+    const auto threads=std::clamp(std::thread::hardware_concurrency()/2,1u,4u);
+    for (unsigned i=0;i<threads;++i) workers.emplace_back([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            std::unique_lock guard(lock);
+            if (!wake.wait(guard,stop,[&]{return next<limit || next==jobs.size();}) ||
+                next==jobs.size()) return;
+            auto& job=jobs[next++];
+            guard.unlock();
+            try { job.ready.set_value(convert(job)); }
+            catch (...) { job.ready.set_exception(std::current_exception()); return; }
+        }
+    });
+    auto sendImage=[](Image& job) {
+        auto bytes=job.ready.get_future().get();
+        word(job.id);
         word(static_cast<uint32_t>(bytes.size()));
         send(bytes.data(),bytes.size());
+    };
+    for (size_t i=0;i<images.size();++i) {
+        sendImage(jobs[i]);
+        {
+            std::lock_guard guard(lock);
+            limit=i+1==images.size() ? jobs.size() : limit+1;
+        }
+        wake.notify_all();
     }
-    for (auto& [name,s]:render) {
-        if (!mapping.contains(name)) continue; // Occluders and light shafts are not solids.
+    for (const auto& [m,id]:bindings) {
+        word(id); word(m.color); word(m.normal); word(m.mask);
+        send(m.tint.data(),sizeof(m.tint));
+        send(m.glow.data(),sizeof(m.glow));
+        const auto value=std::clamp(roughness.at(m.mask)*m.roughness,0.f,1.f);
+        send(&value,sizeof(value));
+    }
+    for (const auto& [name,variants]:mapping) {
+        const auto& s=render.at(name);
         const auto& group=groups.at(name);
-        word(collidable(name));
-        word(ids.at(mapping.at(name)));
-        word(static_cast<uint32_t>(s.vertices.size()));
-        word(static_cast<uint32_t>(s.indices.size()));
-        word(static_cast<uint32_t>(group.size()));
-        static_assert(sizeof(Surface::Vertex)==8*sizeof(float));
-        send(s.vertices.data(),s.vertices.size()*sizeof(Surface::Vertex));
-        send(s.indices.data(),s.indices.size()*sizeof(uint32_t));
-        for (const auto& p:group) {
-            const float placement[]={p.x,p.y,p.z,p.pitch,p.yaw,p.roll,p.sx,p.sy,p.sz};
-            send(placement,sizeof(placement));
-            word(p.door);
-            if (p.door) send(p.end.data(),6*sizeof(float));
+        for (const auto& batch:variants) {
+            word((collidable(name) ? 1u : 0u) | (batch.castsShadow ? 2u : 0u));
+            word(static_cast<uint32_t>(batch.sections.size()));
+            word(static_cast<uint32_t>(batch.instances.size()));
+            for (const auto& section:batch.sections) {
+                // Compact each section. Passing the entire mesh to every
+                // CreateMeshSection duplicates vertices and expands bounds.
+                std::vector<Surface::Vertex> vertices;
+                std::vector<uint32_t> indices;
+                std::vector<uint32_t> remap(s.vertices.size(),UINT32_MAX);
+                for (uint32_t i=0;i<section.count;++i) {
+                    const auto index=s.indices.at(size_t(section.first)+i);
+                    auto& local=remap.at(index);
+                    if (local==UINT32_MAX) {
+                        local=static_cast<uint32_t>(vertices.size());
+                        vertices.push_back(s.vertices.at(index));
+                    }
+                    indices.push_back(local);
+                }
+                word(material(section));
+                word(static_cast<uint32_t>(vertices.size()));
+                word(static_cast<uint32_t>(indices.size()));
+                static_assert(sizeof(Surface::Vertex)==12*sizeof(float));
+                send(vertices.data(),vertices.size()*sizeof(Surface::Vertex));
+                send(indices.data(),indices.size()*sizeof(uint32_t));
+            }
+            for (auto instance:batch.instances) {
+                const auto& p=group.at(instance);
+                const float placement[]={p.x,p.y,p.z,p.pitch,p.yaw,p.roll,p.sx,p.sy,p.sz};
+                send(placement,sizeof(placement));
+                word(p.door);
+                if (p.door) send(p.end.data(),6*sizeof(float));
+            }
         }
     }
     // Directional frame references are shared across several spell sequences.
     // Transport each local texture once. Do not cache decoded game art on disk.
-    const auto art=boss_art(pak);
+    if (bossError) std::rethrow_exception(bossError);
     const float dimensions[]{art.size,art.height,art.radius,art.health,art.speed};
     send(dimensions,sizeof(dimensions));
     word(art.toughness);
@@ -189,14 +308,7 @@ int stream_arena(std::string_view mode, unsigned long client) {
         }
     }
     word(static_cast<uint32_t>(art.textures.size()));
-    for (auto& [path,index]:art.textures) {
-        word(index);
-        const auto data=read_texture(pak,path);
-        if (data.width!=256 || data.height!=256) throw std::runtime_error("Unexpected sprite size "+path);
-        const auto encoded=png(data,true);
-        word(static_cast<uint32_t>(encoded.size()));
-        send(encoded.data(),encoded.size());
-    }
+    for (size_t i=images.size();i<jobs.size();++i) sendImage(jobs[i]);
     return std::fflush(stdout) ? 1 : 0;
 }
 }
