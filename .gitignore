@@ -1,0 +1,17 @@
+/build/
+/decoder/target/
+__pycache__/
+.vs/
+*.user
+*.log
+*.dmp
+*.pak
+*.ucas
+*.utoc
+*.uasset
+*.uexp
+*.ubulk
+*.umap
+*.dll
+*.exe
+source.ini

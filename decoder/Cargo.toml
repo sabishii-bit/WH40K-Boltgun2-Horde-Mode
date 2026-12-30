@@ -1,0 +1,16 @@
+[package]
+name = "boltgun_decode"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+lztans = "=0.1.1"
+
+[profile.release]
+codegen-units = 1
+lto = true

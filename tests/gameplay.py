@@ -1,0 +1,456 @@
+"""Exercise the generated mod in Lua 5.4 without launching either game.
+
+Generate build/generated/BoltgunHorde first. For the optional test dependency,
+run python -m pip install --target build/lua lupa.
+"""
+
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "build" / "lua"))
+from lupa.lua54 import LuaRuntime
+
+
+MOCKS = r"""
+package.preload.UEHelpers = function() return {} end
+function StaticFindObject() return nil end
+function LoopInGameThreadWithDelay(_, callback)
+    assert(type(callback) == 'function')
+end
+function print() end
+math.randomseed(427, 574)
+"""
+
+# Appending the test to the same chunk gives it access to the runtime's local
+# functions without adding test hooks to the mod distributed to players.
+TEST = r"""
+assert(type(advance) == 'function' and type(retry) == 'function',
+       'missing runtime functions, regenerate main.lua from the current build')
+-- Labels are streamed privately from the local game, never generated into the mod.
+setmetatable(labels,{__index=function(_,key) return key end})
+local counts = {3,3,4,3,4,5,4,5,5,3,4,5}
+assert(#campaign.rounds == #counts, 'expected 12 rounds')
+assert(campaign.countdown == 5, 'unexpected countdown')
+assert(campaign.rounds[12].waves[6].enemies[1].tag==sorcerer)
+assert(campaign.carrier~=sorcerer)
+do
+    local clip={length=.5,{1,2,3,4,5,6,7,8,untilTime=.25},{9,untilTime=.5}}
+    for i=0,7 do assert(frameAt(clip,.1,-45*i)==i+1) end
+    assert(frameAt(clip,.25,0)==9 and frameAt(clip,.5,0)==1)
+    assert(frameAt(clip,2,0,true)==9)
+    local function remains(n,count,boss)
+        return blocking({group={left=n,total=count,boss=boss}})
+    end
+    assert(remains(1,9) and not remains(1,10))
+    assert(remains(2,19) and not remains(2,20))
+    assert(remains(1,10,true) and not blocking({optional=true}))
+    local a={bot={MaxHealth=10000,CurrentHealth=5500},damageWindow={},lastHP=10000}
+    assert(not escapeDue(a,1,9500))
+    assert(escapeDue(a,9,8500))
+    assert(not escapeDue(a,9.001,8500))
+    a.damagedAt=19
+    assert(not escapeDue(a,10,5500))
+    assert(not escapeDue(a,19,5500))
+    local empty={index=12,level=0,fallen={},clock=20}
+    a.teleportAt=15
+    a.bot.IsBehaviourLocked=function() return false end
+    a.bot.IsFlinched=a.bot.IsBehaviourLocked
+    a.bot.AttackComponent={IsAttacking=a.bot.IsBehaviourLocked}
+    a.bot.GetActiveStateName_Aware=function() return {ToString=function() return 'Base' end} end
+    a.bot.K2_GetActorLocation=function() return {X=0,Y=0,Z=Z} end
+    assert(not bossCast(empty,a,{},{}),'easy should disable teleports')
+    local state={clock=5,index=3,wave=1,next=5,queue={{tag='pending'}},active={}}
+    advance(state,{}, {})
+    assert(state.wave==2 and #state.queue>1 and state.queue[1].tag=='pending')
+end
+do
+    local p={CapsuleComponent={GetScaledCapsuleRadius=function() return 40 end,
+         GetScaledCapsuleHalfHeight=function() return 100 end}}
+    local exit=arena.encounters[10]
+    assert(exit.exit and #exit.enemies==18)
+    phase='complete'
+    for difficulty,count in ipairs({0,11,18,18}) do
+        local s={started=1,index=12,level=difficulty-1,triggers={[10]={}},queue={}}
+        presence(s,p,pos({16850,-2230,2020}))
+        assert(not s.triggers[10].used)
+        presence(s,p,pos({17550,-2230,2020}))
+        assert(s.triggers[10].used and #s.queue==count)
+        presence(s,p,pos({16850,-2230,2020}))
+        assert(#s.queue==count)
+        for _,job in ipairs(s.queue) do
+            assert(job.fixed[3]==1920 and not blocking(job))
+        end
+    end
+    phase='idle'
+end
+
+-- Verify that the frame guard applies only to a moving Horde bot in Base.
+do
+    local hooks={}
+    RegisterHook=function(name,pre,post) hooks[name:match(':(.+)$')]={pre,post} end
+    bindNavigation()
+    local bot={name='Movement',state='Base'}
+    local mt={__index=function(x,k)
+        if k=='ActiveAnimationSequenceName' then return {ToString=function() return x.name end} end
+    end,__newindex=function(x,k,v)
+        if k=='ActiveAnimationSequenceName' then x.name=v else rawset(x,k,v) end
+    end}
+    setmetatable(bot,mt)
+    function bot:GetAddress() return 74 end
+    function bot:GetActiveStateName_Aware() return {ToString=function() return self.state end} end
+    local ctx={get=function() return bot end}
+    local guard=hooks.TryPlayIdleAnimation
+    phase='playing'
+    session={agents={}}
+    guard[1](ctx)
+    assert(bot.name=='Movement' and hooks.IsMoving[2](ctx)==nil)
+    local a={walking=true,onGraph=true}
+    session.agents[74]=a
+    assert(hooks.IsMoving[2](ctx) and hooks.IsOnNavMesh[2](ctx))
+    guard[1](ctx)
+    assert(bot.name=='Idle')
+    guard[2](ctx)
+    assert(bot.name=='Movement' and not a.restoreWalk)
+    local yaw
+    local v={X=0,Y=400,Z=0}
+    function bot:GetVelocity() return v end
+    function bot:K2_SetActorRotation(r) yaw=r.Yaw end
+    a.bot=bot
+    hooks.FaceTargetOrPlayer[2](ctx)
+    assert(yaw==90,'sideways motion kept facing the target')
+    v.Y=-400
+    hooks.FaceTargetOrPlayer[2](ctx)
+    assert(yaw==-90,'reverse motion kept facing the target')
+    yaw=nil
+    for _,state in ipairs({'AttackStages','Taunt'}) do
+        bot.state=state
+        guard[1](ctx)
+        assert(bot.name=='Movement' and not a.restoreWalk)
+        hooks.FaceTargetOrPlayer[2](ctx)
+        assert(yaw==nil,'override during a combat action')
+    end
+    phase='idle'
+    bot.state='Base'
+    guard[1](ctx)
+    assert(bot.name=='Movement' and hooks.IsMoving[2](ctx)==nil)
+    session=nil
+end
+
+-- Check horizontal and vertical limits, then turn the camera 180 degrees.
+-- A preferred point in view should lose to a safe off-screen alternative.
+do
+    local view={eye={X=0,Y=0,Z=Z},forward={X=1,Y=0,Z=0},right={X=0,Y=1,Z=0},
+                up={X=0,Y=0,Z=1},horizontal=1,vertical=.6}
+    local front,back={3000,0,0,0},{-3000,0,0,0}
+    assert(inView(view,front,200) and not inView(view,back,200))
+    assert(not inView(view,{3000,4000,0},200) and not inView(view,{3000,0,2600},200))
+    assert(inView(view,{3000,3175,0},200))
+    local function pick(points,preferred)
+        return spawnPoint({cursor=0,clock=1},points,view.eye,true,view,preferred)
+    end
+    local point,visible=pick({front,back},front)
+    assert(point==back and not visible)
+    point,visible=pick({front})
+    assert(point==front and visible)
+    view.forward.X=-1
+    point,visible=pick({front,back},back)
+    assert(point==front and not visible)
+    assert(inView(nil,front,200),'missing camera must require warning')
+end
+
+-- Check the real spawner state transition. Merely reaching the podium
+-- cannot grant a key or start a round with no weapon.
+do
+    local sp = {bPickupSpawnerEnabled=true, IsValid=function() return true end}
+    sp.GetSpawnedPickup=function() return nil end
+    assert(not collected(sp,pos(arena.podium),false))
+    assert(collected(sp,pos(arena.podium),true))
+    sp.bPickupSpawnerEnabled=false
+    assert(collected(sp,pos(arena.podium),false))
+end
+
+-- Check that routes never enter a shut door. Simulate opening each room
+-- and follow every chosen start to the player without jumping floors.
+do
+    local nav={clock=1,moving={},cursor=1}
+    for _,ids in pairs(groups) do
+        for _,id in ipairs(ids) do
+            doors[id]={component={SetCollisionEnabled=function() end}}
+        end
+    end
+    local player=pos(arena.podium,115)
+    flow(nav,nearest(player))
+    assert(#arena.spawns == 22 and #arena.boss == 4 and #arena.flying == 9)
+    for _,point in ipairs(arena.spawns) do
+        local i=assert(nearest(pos(point),nav.hops,200), 'unreachable ground spawn')
+        local b=arena.nodes[i]
+        assert((b[1]-point[1])^2+(b[2]-point[2])^2<150^2, 'spawn too far from route')
+    end
+    for _,key in ipairs({'first','Red','Purple','Yellow','exit'}) do
+        openDoors(nav,key)
+        flow(nav,nearest(player))
+        assert(nav.hops[nearest(pos(arena.start,100))], 'spawn disconnected')
+        for id,nodes in pairs(arena.gates) do
+            if not doors[id].opened then
+                for _,ix in ipairs(nodes) do assert(not nav.route[ix], 'crossed closed gate '..id) end
+            end
+        end
+        for i=1,#arena.spawns do
+            local b=spawnPoint(nav,arena.spawns,player,false)
+            local node=assert(nearest(pos(b),nav.hops,2),'spawn has no route')
+            assert(arena.nodes[node][3]+2==b[3],'spawner is above the floor')
+            while node~=nav.target do
+                local _,nextId=waypoint(nav,node)
+                assert(nav.hops[nextId]<nav.hops[node])
+                node=nextId
+            end
+        end
+        for _,p in ipairs({arena.ambull,arena.spawns[15],arena.boss[1],{11120,-6430,1160,-90}}) do
+            local b=spawnPoint(nav,{p},player,false,nil,p)
+            local n=assert(nearest(pos(b),nav.hops,2))
+            assert(b[3]==arena.nodes[n][3]+2 and b[3]<p[3]-120)
+        end
+        local air=arena.flying[1]
+        assert(spawnPoint(nav,{air},player,true)[3]==air[3])
+    end
+    doors={}
+end
+
+-- A mock native spawner captures the real podium and side-room item IDs.
+do
+    local oldPickup,oldRefill=pickup,refill
+    local grants={}
+    pickup=function(w,b,name)
+        grants[#grants+1]=name or b[5]
+        return {IsValid=function() return true end,bPickupSpawnerEnabled=false,
+                GetSpawnedPickup=function()
+                    return {IsValid=function() return false end,GetFName=function()
+                        return {ToString=function() return grants[#grants] end}
+                    end}
+                end}
+    end
+    refill=function() end
+    for i,color in pairs({[3]='Red',[6]='Purple',[9]='Yellow'}) do
+        local state={index=i,clock=0,wave=3,queue={},active={},buttons={},loot={},switches={},items={}}
+        local switch={actor={TriggerComponent={ResetTrigger=function() end}},point=arena.podium}
+        state.switches[color]=switch
+        oldRefill(state,{})
+        grants={}
+        podium(state,{},campaign.rounds[i])
+        assert(#grants==4,'room contents missing behind closed door')
+        assert(grants[1]=='BP_KeyPickup_'..color and not switch.unlocked)
+        advance(state,{},pos(arena.podium))
+        assert(switch.unlocked and not state.waiting)
+        switch.actor.TriggerComponent.bHasTriggered=true
+        secrets(state,{},pos(arena.podium))
+        assert(not switch.unlocked and #grants==4)
+        assert(grants[2]==campaign.rounds[i].reward:match('/(BP_[%w_]+)%.'))
+        assert(grants[3]=='BP_RelicPickup_'..rooms[i].loot and grants[4]=='BP_GrenadeAmmoPickup_Vortex')
+        secrets(state,{},pos(arena.podium))
+        assert(#grants==4, 'room granted twice')
+    end
+    pickup,refill=oldPickup,oldRefill
+end
+
+local function validate(wave, queue)
+    assert(#queue > 0, wave.name..' produced no enemies')
+    local remaining = wave.budget
+    local costs, required = {}, {}
+    local cheapest = math.huge
+    for _,e in ipairs(wave.enemies) do
+        if e.units > 0 then
+            required[e.tag] = (required[e.tag] or 0) + e.units
+        else
+            assert(e.cost > 0 and e.weight > 0, 'bad weighted enemy')
+            costs[e.tag] = e.cost
+            cheapest = math.min(cheapest,e.cost)
+        end
+    end
+    for _,entry in ipairs(queue) do
+        local tag = type(entry) == 'table' and entry.tag or entry
+        if (required[tag] or 0) > 0 then
+            required[tag] = required[tag] - 1
+        else
+            remaining = remaining - assert(costs[tag], 'unexpected enemy '..tag)
+        end
+    end
+    for tag,n in pairs(required) do assert(n == 0, 'missing '..tag) end
+    assert(remaining >= 0 and remaining < cheapest, 'incorrect budget for '..wave.name)
+end
+
+for i,r in ipairs(campaign.rounds) do
+    assert(r.boss == (i % 3 == 0), 'wrong boss flag in round '..i)
+    assert(#r.waves == counts[i] + (r.boss and 1 or 0), 'wave count in round '..i)
+    for j,wave in ipairs(r.waves) do
+        if j > counts[i] then
+            assert(#wave.enemies == 1 and wave.enemies[1].units == 1, 'expected a single boss')
+        end
+        for trial = 1,16 do validate(wave, choose(wave)) end
+    end
+end
+
+local w, player = {}, {}
+local s = {clock=0, index=1, wave=0, next=campaign.countdown, queue={}, active={}}
+session, phase = s, 'playing'
+-- Count sound requests on the same scheduler that handles real pickup,
+-- countdown and reward events. No assets or audio device are needed here.
+local audioLog={}
+local function record(k) audioLog[#audioLog+1]=k end
+local oldSoundLib,oldCue,oldMusic,oldStart=soundLibrary,nativeCue,music,startEffects
+soundLibrary=function() return {ClearMusicTriggers=function() record('clear') end} end
+nativeCue=function(_,key) record(key) end
+music=function(_,key) record(key) end
+startEffects=function(state)
+    state.audioSettings={IsValid=function() return true end,MasterVolume=.5,UIVolume=.25}
+    state.effects={write=function(_,buf)
+        assert(buf:byte(2)==32,'wrong master/UI mix')
+        record(buf:byte(1))
+        return true
+    end,flush=function() return true end}
+end
+s.audio=true
+eventAudio(s,w,'begin')
+assert(audioLog[1]=='PurgeModeStingerStart_Cue' and audioLog[2]=='MUS_HordeMode_CombatFormidable')
+local normal, bosses, rewards, refills = 0,0,0,0
+local claimed = false
+local messages = {}
+notify = function(title, body)
+    messages[#messages+1] = {title, body}
+end
+podium = function(state, world, round)
+    assert(state == s and world == w and round == campaign.rounds[s.index])
+    assert(not s.waiting and #s.active == 0 and #s.queue == 0)
+    assert(round.reward ~= '', 'missing reward')
+    rewards = rewards + 1
+    s.waiting = true
+end
+collected = function(spawner, p)
+    assert(spawner == s.waiting and p == player)
+    return claimed
+end
+refill = function(state, world)
+    assert(state == s and world == w)
+    refills = refills + 1
+end
+local function step(t)
+    assert(t >= s.clock and #s.queue == 0)
+    s.clock = t
+    advance(s,w,player)
+end
+
+-- No guards or other wave actors before the pickup and full countdown.
+s.waiting = false
+step(10)
+assert(s.waiting == false and s.wave == 0 and #s.queue == 0)
+claimed = true
+step(11)
+claimed = false
+assert(s.waiting == nil and #s.queue == 0 and refills == 0)
+assert(s.countdownTitle == 'HordeMode_RoundBegins')
+
+for i,r in ipairs(campaign.rounds) do
+    assert(s.index == i and s.wave == 0 and phase == 'playing')
+    assert(#audioLog==2*i+1 and audioLog[#audioLog]==(r.boss and 2 or 1),'wrong countdown cue')
+    assert(s.next == s.clock + campaign.countdown + 30001/60000, 'bad countdown in round '..i)
+    for j = 1,counts[i] do
+        local due = s.next
+        step(due - 0.01)
+        assert(#s.queue == 0 and s.wave == j-1, 'premature release')
+        step(due)
+        assert(s.index == i and s.wave == j, 'missing wave '..j..' in round '..i)
+        local ordinary = {}
+        local bossCount, guards = 0, 0
+        for _,job in ipairs(s.queue) do
+            assert(type(job.tag) == 'string')
+            if job.point then
+                assert(job.tag == 'Boltgun.Faction.Cultists.AutogunCultist')
+                guards = guards + 1
+            elseif job.boss then
+                assert(r.boss and j == 3, 'boss outside wave 3')
+                assert(job.tag == r.waves[#r.waves].enemies[1].tag, 'incorrect boss')
+                bossCount = bossCount + 1
+            else
+                ordinary[#ordinary+1] = job.tag
+            end
+        end
+        assert(bossCount == ((r.boss and j == 3) and 1 or 0), 'boss count mismatch')
+        assert(guards == ((i == 1 and j == 1) and 2 or 0))
+        if j == 1 then assert(s.banner == 'HordeMode_Purge' and not s.countdownTitle) end
+        validate(r.waves[j],ordinary)
+        normal, bosses = normal+1, bosses+bossCount
+        if j < counts[i] then assert(s.next == due + r.delay, 'incorrect wave delay') end
+        -- Simulate both quick clears and a wave with one survivor. Neither
+        -- should affect the clock, but the final kill must gate rewards.
+        s.queue = {}
+        s.active = (j == counts[i] or j % 2 == 0) and {{job={}}} or {}
+    end
+    step(s.clock + 120)
+    assert(#audioLog==2*i+1,'early round-complete sound or duplicated countdown')
+    assert(s.index == i and not s.waiting and phase == 'playing' and #s.queue == 0,
+           'round did not wait for final kill')
+    s.active = {}
+    step(s.clock)
+    assert(audioLog[2*i+2]==3,'missing completion sound')
+    if i < #counts then
+        assert(s.waiting and rewards == i, 'missing intermission')
+        step(s.clock + 120)
+        assert(s.waiting and s.index == i and rewards == i, 'missed or duplicated reward')
+        claimed = true
+        step(s.clock)
+        claimed = false
+        assert(not s.waiting and s.index == i+1 and s.wave == 0)
+    end
+end
+assert(phase == 'complete' and not s.waiting and #s.queue == 0)
+assert(normal == 48 and bosses == 4 and rewards == 11 and refills == 11)
+assert(#audioLog==28 and audioLog[27]=='PurgeModeStingerComplete_Cue' and audioLog[28]=='clear')
+s.audio=nil
+soundLibrary,nativeCue,music,startEffects=oldSoundLib,oldCue,oldMusic,oldStart
+assert(s.banner == 'HordeMode_PurgeComplete', 'missing victory notification')
+
+-- The optional secret adds two enemies at the start of each round unless
+-- one is already alive. They do not block victory.
+phase = 'playing'
+s.index, s.wave, s.next, s.discovered = #counts,0,s.clock,true
+step(s.clock)
+local optional = {}
+for _,job in ipairs(s.queue) do
+    if job.ambull then optional[#optional+1] = {job=job} end
+end
+assert(#optional == 2)
+s.queue, s.active, s.wave = {},{optional[1]},0
+step(s.next)
+for _,job in ipairs(s.queue) do assert(not job.ambull, 'duplicate optional enemies') end
+s.queue, s.wave = {},counts[#counts]
+step(s.clock)
+assert(phase == 'complete', 'optional enemies blocked victory')
+
+-- An unspawned enemy is never a kill. Exhausting the retry budget must fail
+-- the session instead of silently moving to the next wave.
+for _,boss in ipairs({false,true}) do
+    local state = {queue={}, clock=10, index=1, wave=1}
+    local job = {tag='test', boss=boss}
+    for failure = 1,2 do
+        retry(state,job)
+        assert(#state.queue == 1 and job.retries == failure)
+        job = table.remove(state.queue)
+        assert(job.tag == 'test' and job.boss == boss, 'retry lost job identity')
+    end
+    assert(not pcall(retry,state,job), 'third spawn failure must abort')
+    assert(job.retries == 3 and #state.queue == 0, 'unexpected extra retry')
+end
+"""
+
+
+def main():
+    path = ROOT / "build" / "generated" / "BoltgunHorde" / "Scripts" / "main.lua"
+    script = path.read_text(encoding="utf-8")
+    lua = LuaRuntime()
+    lua.execute(MOCKS)
+    lua.execute(script + "\n" + TEST, name="@generated/main.lua")
+    print("Passed 12 rounds, 48 normal waves, four simultaneous boss events, 11 intermissions, three key rooms, gated routes and spawn retries.")
+
+
+if __name__ == "__main__":
+    main()
