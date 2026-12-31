@@ -1275,10 +1275,22 @@ function results.create(widget,s,real)
     return ui
 end
 
--- Use real time only for the reveal. WB_Death pauses world time.
+-- W_UI_17_Level_Complete_Horde calls Complete Current Stage on each
+-- OnKeyDown or OnMouseButtonDown, even during a delay. WB_Death pauses
+-- world time, so use real time for the reveal.
 results.duration={.5,1.5,1,1,.5}
-function results.advance(ui,real,skip,play)
+function results.menu(ui)
+    ui.done=true
+    ui.buttons:SetVisibility(ui.visibility)
+    ui.widget.Button_QuitMenu:SetUserFocus(H.GetPlayerController())
+    log("Game Over awaiting selection")
+end
+function results.advance(ui,real,skip,play,down)
     if ui.done then return end
+    if ui.waitRelease then
+        if not down then results.menu(ui) end
+        return
+    end
     if not ui.open then
         ui.open=true
         play("UI_LevelCompleteScreenOpen")
@@ -1290,10 +1302,11 @@ function results.advance(ui,real,skip,play)
         local alpha=skip and 1 or math.min(1,(real-ui.start)/duration)
         if i==5 then
             if alpha<1 then return end
-            ui.done=true
-            ui.buttons:SetVisibility(ui.visibility)
-            ui.widget.Button_QuitMenu:SetUserFocus(H.GetPlayerController())
-            log("Game Over awaiting selection")
+            play("UI_MissionStatsGenericHit_Cue")
+            -- CommonUI can activate the focused button on release. Don't
+            -- hand it the same click or confirm that finished the reveal.
+            if skip or (down and ui.skipped) then ui.waitRelease=true
+            else results.menu(ui) end
             return
         end
         local value=results.value(i,ui.values[i],alpha)
@@ -1311,20 +1324,33 @@ function results.advance(ui,real,skip,play)
         play("UI_MissionStatsGenericHit_Cue")
         ui.stage,ui.tick,ui.last=i+1,nil,nil
         ui.start=(skip and real or ui.start+duration)+.5
-        if skip then return end
+        if skip then ui.skipped=true return end
     end
+end
+function results.input(ui)
+    if ui.poll==nil then ui.poll=package.loadlib(bridge,"results_input") or false end
+    if ui.poll then
+        local state=ui.poll("pressed","held","released")
+        -- Ignore keys held through death or while returning to the window.
+        local skip=ui.primed and state=="pressed"
+        ui.primed=state~=nil
+        return skip,state=="held" or state=="pressed"
+    end
+    -- A previous helper can still be loaded until the game restarts.
+    local controller=H.GetPlayerController()
+    local pressed=valid(controller) and controller:WasInputKeyJustPressed({KeyName=FName("AnyKey")})
+    local skip=pressed and not ui.pressed
+    ui.pressed=pressed
+    return skip,pressed
 end
 function results.update(s,w,real)
     local ui=s.panel
     if not ui or ui.done or not active(ui.widget) then return end
-    local controller=H.GetPlayerController()
-    -- The loader can tick more than once in the same input frame.
-    local pressed=valid(controller) and controller:WasInputKeyJustPressed({KeyName=FName("AnyKey")})
-    local skip=pressed and not ui.pressed
-    ui.pressed=pressed
+    local skip,down=results.input(ui)
+    if not down then ui.skipped=nil end
     results.advance(ui,real,skip,function(key)
         if s.audio then protect(nativeCue,w,key) end
-    end)
+    end,down)
 end
 local function closeEffects(s)
     if s and s.effects then

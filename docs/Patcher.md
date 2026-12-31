@@ -82,6 +82,10 @@ python tests\patcher.py --source $source --game $target
 
 The scene tests check placements, textures, actors and labels. The Lua tests simulate waves, rewards, movement, spawn retries and recovery. See the [parity review](../tests/Parity.md) for live testing.
 
+## Publish a release
+
+Keep only the latest published release on GitHub. Upload **BoltgunHordePatcher.exe** and its **.sha256** file, publish the release as latest, then download both files through the public links. Check the executable against the local build and the published checksum before deleting older GitHub releases and their attachments. Keep the Git tags, source history and local release archives.
+
 ## How the arena loads
 
 The tested games use Unreal Engine 4.27.2 (CL 68871) and 5.7.4 (CL 178136). The sequel cannot run the original UE4 map and scripts directly. The C++ reader builds Lua tables and a navigation graph from the level, then matches enemy types to the sequel’s spawn tables.

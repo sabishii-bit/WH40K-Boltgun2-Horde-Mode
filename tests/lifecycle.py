@@ -311,27 +311,45 @@ do
     H.GetWorld,H.GetPlayer,H.GetPlayerController,gs.IsGamePaused=getWorld,getPlayer,getController,isPaused
 end
 phase='complete'
+local sample='pressed'
+local oldLoad=package.loadlib
+package.loadlib=function(path,fn)
+    assert(path==bridge and fn=='results_input')
+    return function(press,hold,release)
+        assert(press=='pressed' and hold=='held' and release=='released')
+        return sample
+    end
+end
 fresh.IsDead=function() return true end
 tick()
 assert(not session.controller,'controller retained on Game Over')
 assert(session.panel and session.final[1]==1 and session.final[2]==0 and session.final[3]==0)
--- A held key may be reported across multiple callbacks in a paused frame.
-local normalController=H.GetPlayerController
-local pressed=false
-local input={IsValid=gi.IsValid,WasInputKeyJustPressed=function(_,key)
-    assert(key.KeyName=='AnyKey')
-    return pressed
-end}
-H.GetPlayerController=function() return input end
+-- Ignore the fire button held through death. Returning to the window with
+-- another key held must also leave the first stat untouched.
+local ui=session.panel
+assert(ui.stage==1)
+sample='held' tick()
+sample=nil tick()
+sample='pressed' tick()
+sample='released' tick()
+assert(ui.stage==1 and buttons.v==2 and focus==1)
+-- All five presses occur before the initial timer would expire. CommonUI
+-- receives no focus until the last button goes up.
 for i=1,5 do
-    assert(session.panel.stage==i and not session.panel.done)
-    pressed=true
+    assert(ui.stage==i and not ui.done)
+    sample='pressed'
     tick()
+    sample='held'
     tick()
-    pressed=false
+    assert(ui.stage==math.min(i+1,5) and not ui.done and buttons.v==2 and focus==1)
+    if i<5 then
+        assert(ui.rows[i].value==results.value(i,ui.values[i],1))
+        if i<4 then assert(not ui.rows[i+1].value) end
+    end
+    sample='released'
     tick()
 end
-H.GetPlayerController=normalController
+package.loadlib=oldLoad
 assert(session.panel.done and session.panel.rows[2].value=='00:00.00')
 assert(phase=='defeated' and returns==0 and focus==2,'exit encounter death failed')
 -- Native travel may replace the world before we receive the click callback.

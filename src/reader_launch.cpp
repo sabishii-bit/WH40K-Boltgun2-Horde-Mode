@@ -2,6 +2,8 @@
 // reader and inherit just its pipe and NUL. No console or shell is created.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <xinput.h>
+#include "results_input.hpp"
 #include <string>
 #include <vector>
 
@@ -73,4 +75,36 @@ extern "C" __declspec(dllexport) int open_card(lua_State*) noexcept {
 }
 extern "C" __declspec(dllexport) int open_effects(lua_State*) noexcept {
     try { return start(L"effects",true) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// WB_Death can route input entirely through Slate while world time is
+// paused. Sample only while Horde is animating its results. GetKeyboardState
+// reads this thread's message queue, including mouse buttons, without a hook.
+// Like open_scene, return arguments already on the Lua stack. Called with
+// ("pressed","held","released"), the first return value names the state.
+extern "C" __declspec(dllexport) int results_input(lua_State*) noexcept {
+    static thread_local bg::ResultsInput input;
+    static thread_local ULONGLONG retry[XUSER_MAX_COUNT]{};
+    const HWND window=GetForegroundWindow();
+    bg::ResultsInput::Keys keys{};
+    if (!window || GetWindowThreadProcessId(window,nullptr)!=GetCurrentThreadId() ||
+        !GetKeyboardState(keys.data())) {
+        input={};
+        return bg::ResultsInput::inactive;
+    }
+    bg::ResultsInput::Pads pads{};
+    const auto now=GetTickCount64();
+    for (DWORD i=0;i<XUSER_MAX_COUNT;++i) {
+        if (now<retry[i]) continue;
+        XINPUT_STATE state{};
+        if (XInputGetState(i,&state)!=ERROR_SUCCESS) {
+            retry[i]=now+1000;
+            continue;
+        }
+        const auto& pad=state.Gamepad;
+        pads[i]=pad.wButtons;
+        if (pad.bLeftTrigger>XINPUT_GAMEPAD_TRIGGER_THRESHOLD) pads[i]|=1u<<16;
+        if (pad.bRightTrigger>XINPUT_GAMEPAD_TRIGGER_THRESHOLD) pads[i]|=1u<<17;
+    }
+    return input.sample(keys,pads);
 }

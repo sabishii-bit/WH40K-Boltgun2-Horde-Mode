@@ -83,7 +83,13 @@ The following checks use the original cooldowns in seconds. An enemy may wait lo
 
 Boltgun's `W_UI_17_Level_Complete_Horde` uses the same counters as its live HUD. After a death, **Purge Ended** shows Round Reached, Time, Heretics Killed and Difficulty. The timer starts when the player takes the opening Boltgun. Results show hundredths of a second. The mod uses the original labels and the sequel's matching font, gradients and sound cues. It keeps the sequel's death panel and places the results to its right.
 
-The reveal uses real time while gameplay is paused. Round, time and kills count up at 2.5–3, 3.5–5 and 5.5–6.5 seconds respectively. Difficulty appears at 8 seconds. The native controls return at 9 seconds with focus on Quit to Menu. A new key press reported by the player controller advances one stage.
+The reveal uses real time while gameplay is paused. Round, time and kills count up at 2.5–3, 3.5–5 and 5.5–6.5 seconds respectively. Difficulty appears at 8 seconds. The native controls return at 9 seconds with focus on Quit to Menu.
+
+In Boltgun, the Horde results widget calls `Complete Current Stage` from both `OnKeyDown` and `OnMouseButtonDown`, including during the opening and inter-row delays. Each press completes one row. The next press after Difficulty reveals the buttons and focuses Quit to Menu.
+
+The sequel's paused menu can consume input before the player controller sees it. During the reveal, the helper checks the focused game's window thread for keyboard and mouse buttons and polls XInput for controller buttons. Holding a button advances once. The menu waits for the final press to be released so the same input cannot activate Quit.
+
+Two isolated Steam encounters exercised five simulated presses each, first during the initial delay and then during the rolling values. Both completed in order, kept the buttons hidden through the last press and restored them on release. Restart produced fresh results and Quit restored campaign state. The window was in the background, so the test supplied synthetic button states to the same input logic. Physical devices and very short taps between frames remain unverified.
 
 An isolated Steam run on Hard collected the opening weapon and killed three enemies. The HUD and results agreed on three kills, and the displayed time was 00:06.28. After Restart Level, death before the pickup showed round 1, 00:00.00, zero kills and Hard. Quit to Menu restored campaign state. A separate visual check used round 11, 1,234 kills and Exterminatus to check the layout. The game ran muted and the lifecycle test simulated skip input.
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WarhammerBoltgunMount VERSION 1.2.0 LANGUAGES CXX)
+project(WarhammerBoltgunMount VERSION 1.2.1 LANGUAGES CXX)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use a Windows x64 compiler")
 endif()
@@ -54,6 +54,7 @@ add_executable(BoltgunMount src/main.cpp src/stream.cpp src/materials.cpp src/te
                src/lighting.cpp src/shafts.cpp src/bounce.cpp
                src/stingers.cpp src/effects.cpp)
 add_library(HordeReader SHARED src/reader_launch.cpp)
+target_link_libraries(HordeReader PRIVATE user32 xinput9_1_0)
 if(MSVC)
   # Optional bulk imports use the MSVC ABI of the pinned UE4SS distribution.
   target_sources(HordeReader PRIVATE src/scene_bridge.cpp)
@@ -106,6 +107,9 @@ add_custom_command(TARGET BoltgunHordePatcher POST_BUILD
     "${CMAKE_CURRENT_SOURCE_DIR}/build/BoltgunHordePatcher.exe")
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(results_input_test tests/results_input_test.cpp)
+  target_include_directories(results_input_test PRIVATE src)
+  add_test(NAME results_input COMMAND results_input_test)
   add_executable(scene_batch_test tests/scene_batch_test.cpp)
   target_include_directories(scene_batch_test PRIVATE src)
   add_test(NAME scene_batch COMMAND scene_batch_test)
