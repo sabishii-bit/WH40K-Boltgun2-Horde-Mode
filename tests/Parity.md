@@ -43,7 +43,49 @@ Two accelerated runs exercised the installed mod from the main menu on a separat
 
 Both reached Purge Complete. Malum's test returned to the menu after the ambush. Nyra's continued to the end trigger, displayed Purge Successful and returned through the regular exit handler. These were instrumented gameplay tests. Normal pacing, physical switch input, every walkable surface, subjective visual fidelity and combat balance require separate playtesting. The overnight game session ran with sound disabled.
 
+## Pink Horror splits
+
+The original spawner checks for a navigation mesh at the orb's landing point. The host map's mesh does not reach the mounted arena. In an isolated Steam test, both orbs bounced for five seconds and expired without spawning an enemy.
+
+The mod now spawns one Blue Horror per orb at its first reachable floor bounce if the native spawn failed. Like other summons, the children add to the kill counter without changing the original wave quota.
+
+In a repeat test on Exterminatus, one Pink Horror produced two Blue Horrors. Two simultaneous deaths produced four alongside an ordinary Blue Horror. All six children had the native split flag and moved. The ordinary Blue Horror kept its original flag. Killing all ten enemies left no active enemies or pending splits. The test used scripted damage, extra player health and muted audio. The game did not report a completed spawn animation for the children.
+
+## Enemy behavior
+
+The audit covered all 20 wave types and the optional Ambull. In isolated Steam encounters on Exterminatus, each type entered an attack. The test used a stationary Malum, scripted damage, extra health and muted audio. It shortened the first relocation timer for the Terminator and Lord of Change. The test ended with 37 kills and no active enemies.
+
+After adding the individual attack timers, a second run on Easy recorded attacks from all 21 types. The live attack components matched all 44 expected Easy settings, including the disabled native flight action that the mod handles separately. The checks establish that the settings took effect. They do not establish identical attack frequency or combat balance.
+
+* An Aspiring Champion that qualified for resurrection returned as a Chosen Champion. The Great Unclean One created Nurglings both during combat and after death. The mod now registers these pawns for pursuit and kill counting. They do not increase the wave quota.
+* The two Plague Toad sizes left the floor and landed in separate tests. Both use the sequel's native jump arc. Ground routing uses each pawn's capsule height. Steering yields to native attacks, taunts, retreats and Screamer dives.
+* The reader separates 22 ground and 10 flight-only teleport zones. The Terminator, Sorcerer and Lord of Change use connected ground destinations. The Terminator and Lord of Change both attacked again after landing. The automated test also checks recovery when the destination becomes blocked.
+* The reader maps 70 attack settings, including difficulty overrides, to 19 wave types and the optional Ambull. The Sorcerer uses a separate implementation. Where the sequel splits a move into separate range variants, they use the same source timer.
+* Seventeen enemies have an extra Horde pickup roll. The reader keeps the original 4% or 5% chance and repeated entries in each loot pool. A forced roll produced a miniature relic. All six miniature pickup types spawned with collision enabled. The test did not measure drop rates across normal play.
+
+The following checks use the original cooldowns in seconds. An enemy may wait longer for an attack to finish or a target to come into range.
+
+| Enemy | Checks |
+|---|---|
+| Cultists | Autogun 3, weapon jam 5, plasma 2, heavy stubber 2, sergeant shotgun 2 |
+| Tactical Marine | Ranged 3, knife 2. On Easy, ranged 2.5 and grenade 35. On Exterminatus, ranged 1, knife 0.5 and grenade 10. |
+| Champions | Plasma 4 and melee 2. Only the Aspiring Champion changes to 3 and 1.5 on Exterminatus. |
+| Terminator | Reaper 4 and teleport 30. Easy uses Reaper 6 and disables teleport. |
+| Plague Toads and Bloat Drone | Bile 3, lesser bile 2, tongue 2, drone spitter 6 |
+| Nurgling | Chase leap 0.4, close claw 1, slop 15 |
+| Pink and Blue Horrors | Fireball 2, claw 1.5, two Blue Horrors on a successful split |
+| Flamers | Flickering Flames 2. The Exalted Flamer also has Blue Fire 3. On Easy it loses Blue Fire and uses Flickering Flames 3. |
+| Screamer and Ambull | Lamprey Bite 1.5, Ambull melee 1. The optional Ambull keeps its no-burrow variant. |
+| Great Unclean One | The Exterminatus test recorded Puke Bile and Nurglings Crawl Forth with timers of 6 and Doomsday Bell disabled. |
+| Lord of Change | Baleful Sword 4, ranged attacks 10, flight 45 or 30 on Easy and Exterminatus |
+
 ## Game Over
+
+Boltgun's `W_UI_17_Level_Complete_Horde` uses the same counters as its live HUD. After a death, **Purge Ended** shows Round Reached, Time, Heretics Killed and Difficulty. The timer starts when the player takes the opening Boltgun. Results show hundredths of a second. The mod uses the original labels and the sequel's matching font, gradients and sound cues. It keeps the sequel's death panel and places the results to its right.
+
+The reveal uses real time while gameplay is paused. Round, time and kills count up at 2.5–3, 3.5–5 and 5.5–6.5 seconds respectively. Difficulty appears at 8 seconds. The native controls return at 9 seconds with focus on Quit to Menu. A new key press reported by the player controller advances one stage.
+
+An isolated Steam run on Hard collected the opening weapon and killed three enemies. The HUD and results agreed on three kills, and the displayed time was 00:06.28. After Restart Level, death before the pickup showed round 1, 00:00.00, zero kills and Hard. Quit to Menu restored campaign state. A separate visual check used round 11, 1,234 kills and Exterminatus to check the layout. The game ran muted and the lifecycle test simulated skip input.
 
 An isolated Steam run left Malum on Game Over for 14 seconds with no input. The game remained paused in the same world. Load Last Save was hidden and disabled. Invoking the native Restart Level handler rebuilt Sanctum of Slaughter with a new pawn at round 1 and the same character and difficulty. After the second death, Quit to Menu activated the main menu with the title screen inactive. The mod restored campaign controls before the next run. These checks used widget callbacks, without physical mouse or controller input.
 
@@ -71,7 +113,8 @@ A separate targeted test recorded the Possession cast converting an Autogun Cult
 ## Remaining differences
 
 * The sequel supplies the combat pawn, aiming, projectile and melee damage systems. Sprite shading, animation-to-attack synchronization, resurrection targets, possession and teleport effects are approximations. Soul Shield is missing. The full UE4 attack state machine does not run in UE5.
-* Ordered spawn requests use the sequel's portals and a safety limit of 64 tracked combatants. The requested preference for off-camera spawns and portal warnings is retained. No extra final-kill slowdown was added.
+* Eyes of Change uses the sequel's attack instead of the original enemy transformations. The sequel still controls attack selection, damage, projectile behavior and summon counts. Relocation effects, landing damage and path choices are approximations.
+* Ordered spawn requests use the sequel's portals and pause at 64 tracked combatants. Native summons can exceed that count. The requested preference for off-camera spawns and portal warnings is retained. No extra final-kill slowdown was added.
 * Hero-specific equipment, HUD layout and font, voice lines, lighting, collision, pathfinding, secret interactions and results presentation still have differences. The mod does not create native Horde records or achievements.
 
 Run the [verification checks](../docs/Patcher.md#run-the-tests) after regenerating the mod. The live test driver is excluded from the installed script.

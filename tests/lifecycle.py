@@ -14,6 +14,7 @@ function StaticFindObject() return sys end
 function FindAllOf() return {} end
 function FindFirstOf() return nil end
 function FName(s) return s end
+function FText(s) return s end
 """
 
 TEST = r"""
@@ -174,9 +175,22 @@ end
 local gameOver=button(65)
 gameOver.Button_LoadLastSave=button(66)
 gameOver.Button_RestartLevel=button(67)
+gameOver.Button_QuitMenu=button(68)
 gameOver.IsActivated=function() return true end
 local focus=0
 gameOver.Button_RestartLevel.SetUserFocus=function() focus=focus+1 end
+gameOver.Button_QuitMenu.SetUserFocus=function() focus=focus+1 end
+local builtPanels=0
+local buttons=button(69)
+results.create=function(widget,s,real)
+    builtPanels=builtPanels+1
+    local rows={}
+    for i=1,4 do rows[i]={SetText=function(self,str) self.value=str end} end
+    local root=button(70)
+    function root:RemoveFromParent() self.removed=true end
+    return {widget=widget,buttons=buttons,visibility=buttons.v,root=root,rows=rows,
+            stage=1,start=real+2.5,values=s.final}
+end
 local context={get=function() return gameOver end}
 local construct=assert(hooks[deathUI..':Construct'])
 local restart=assert(hooks[deathUI..':'..restartEvent])
@@ -186,12 +200,28 @@ assert(focus==0 and phase=='idle' and gameOver.Button_LoadLastSave.e,'intercepte
 local dead={IsValid=function() return true end,GetAddress=function() return 42 end,
             IsDead=function() return true end,K2_GetActorLocation=function() return {Z=Z} end}
 setmetatable(labels,{__index=function(_,key) return key end})
+do
+    local s={clock=14,level=0,index=1,kills=0}
+    assert(results.snapshot(s)[2]==0,'time before collecting the Boltgun counted')
+    s.started=2.25
+    s.active={{bot=dead},{bot=dead,possessed=true},{spawner={}},{bot={IsValid=gi.IsValid,IsDead=function() return false end}}}
+    for i,key in ipairs({'Difficulty1','Difficulty2','Difficulty3','DIFFICULTY_NAME_EXTREME'}) do
+        s.level=i-1
+        local values=results.snapshot(s)
+        assert(values[1]==1 and values[2]==11.75 and values[3]==1 and values[4]==key)
+    end
+    assert(results.value(1,11,.5)=='5')
+    assert(results.value(2,59.999,1)=='00:59.99' and results.value(2,60,1)=='01:00.00')
+    assert(results.value(2,3600.98,1)=='60:00.98' and results.value(2,6000,1)=='100:00.00')
+    assert(results.value(3,1000000,1)=='1,000,000' and results.value(3,999,1)=='999')
+    assert(results.value(4,'Hard',.999)=='' and results.value(4,'Hard',1)=='HARD')
+end
 suspendCampaign(gi)
 local original=suspended
 world.name,world.id='/HiveCity_C/',33
 phase,lastTime='playing',5
 local stopped=0
-session={index=4,wave=1,player=42,world=world.id,clock=5,active={},moving={},
+session={index=4,wave=1,player=42,world=world.id,clock=5,started=.75,kills=1234,level=2,active={},moving={},
          effects={close=function() stopped=stopped+1 end}}
 H.GetPlayer=function() return nil end
 tick()
@@ -202,7 +232,28 @@ FindAllOf=function(name) return name=="WB_Death_C" and {gameOver} or {} end
 construct(context)
 tick()
 H.GetPlayer=function() return nil end
-for _,time in ipairs({103.9,104.1,120,400,3701}) do
+local panel=assert(session.panel)
+local rows=panel.rows
+assert(buttons.v==2 and not panel.done and not rows[1].value)
+local function reveal(t)
+    realtime=101+t
+    tick()
+end
+reveal(2.75)
+assert(rows[1].value=='2' and not rows[2].value)
+reveal(3)
+assert(rows[1].value=='4')
+reveal(4.25)
+assert(rows[2].value=='00:02.12')
+reveal(6)
+assert(rows[2].value=='00:04.25' and rows[3].value=='617')
+reveal(7.5)
+assert(rows[3].value=='1,234' and rows[4].value=='')
+reveal(8)
+assert(rows[4].value=='DIFFICULTY3' and buttons.v==2 and focus==0)
+reveal(9)
+assert(panel.done and buttons.v==4 and focus==1)
+for _,time in ipairs({120,400,3701}) do
     -- Cached widgets can run their own visibility bindings after activation.
     gameOver.Button_LoadLastSave.v,gameOver.Button_LoadLastSave.e=4,true
     realtime=time
@@ -210,12 +261,14 @@ for _,time in ipairs({103.9,104.1,120,400,3701}) do
     assert(returns==0 and phase=='defeated' and session.index==4,'Game Over exited without input')
     assert(session.clock==5 and stopped==1 and focus==1,'advanced combat, repeated cleanup or stole focus')
     assert(gameOver.Button_LoadLastSave.v==1 and not gameOver.Button_LoadLastSave.e)
+    assert(builtPanels==1 and panel.rows[2].value=='00:04.25')
 end
 restart({get=function() return button(80) end})
 assert(phase=='defeated','unrelated widget restarted Horde')
 restart(context)
 restart(context)
 assert(phase=='loading' and not session and suspended==original)
+assert(panel.root.removed and buttons.v==4,'results leaked across restart')
 assert(selected=='Boltgun.Player.Character.Malum' and level==2)
 local built=0
 local fresh={IsValid=gi.IsValid,IsDead=function() return false end,GetAddress=function() return 43 end}
@@ -261,6 +314,25 @@ phase='complete'
 fresh.IsDead=function() return true end
 tick()
 assert(not session.controller,'controller retained on Game Over')
+assert(session.panel and session.final[1]==1 and session.final[2]==0 and session.final[3]==0)
+-- A held key may be reported across multiple callbacks in a paused frame.
+local normalController=H.GetPlayerController
+local pressed=false
+local input={IsValid=gi.IsValid,WasInputKeyJustPressed=function(_,key)
+    assert(key.KeyName=='AnyKey')
+    return pressed
+end}
+H.GetPlayerController=function() return input end
+for i=1,5 do
+    assert(session.panel.stage==i and not session.panel.done)
+    pressed=true
+    tick()
+    tick()
+    pressed=false
+    tick()
+end
+H.GetPlayerController=normalController
+assert(session.panel.done and session.panel.rows[2].value=='00:00.00')
 assert(phase=='defeated' and returns==0 and focus==2,'exit encounter death failed')
 -- Native travel may replace the world before we receive the click callback.
 world.id=35
@@ -275,9 +347,11 @@ tick()
 assert(built==2 and phase=='playing' and returns==0 and suspended==original)
 H.GetPlayer=function() return nil end
 tick()
-assert(phase=='defeated' and focus==3,'native death screen without a pawn was ignored')
+assert(phase=='defeated' and session.panel and buttons.v==2,'native death screen without a pawn was ignored')
+local pending=session.panel
 world.name,world.id='SA_MainMenu_Scene',36
 tick()
+assert(pending.root.removed and buttons.v==4,'early menu travel left campaign controls hidden')
 assert(phase=='idle' and not suspended and not session and returns==0,'duplicate native menu travel')
 assert(gi.CampaignState.CampaignId.A==1 and gameOver.Button_LoadLastSave.e and gameOver.Button_LoadLastSave.v==4)
 back(world)
@@ -291,4 +365,4 @@ if __name__ == "__main__":
     lua.execute(MOCKS + STUBS)
     script = path.read_text(encoding="utf-8")
     lua.execute(script + "\nlocal function check()\n" + TEST + "\nend\ncheck()", name="@generated/main.lua")
-    print("Passed Steam menu activation, campaign suspension, pause layout, gates, failed travel, Game Over waiting, restart and return.")
+    print("Passed Steam menu activation, campaign suspension, pause layout, gates, failed travel, Game Over stats, reveal timing, skipping, restart and return.")

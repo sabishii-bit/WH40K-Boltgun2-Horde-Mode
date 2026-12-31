@@ -70,7 +70,10 @@ std::map<std::string,std::string> messages(const Pak& pak) {
         if (count>10000) throw std::runtime_error("Oversized text table");
         for (uint32_t i=0;i<count;++i) {
             auto key=string(),value=string();
-            if (key.starts_with("HordeMode_") || key.starts_with("HORDEMODE_") || key=="SECRET_DISCOVERED")
+            // The Horde results widget uses the shared difficulty names in BP_UIData.
+            if (key.starts_with("HordeMode_") || key.starts_with("HORDEMODE_") || key=="SECRET_DISCOVERED" ||
+                key=="Difficulty" || key=="Difficulty1" || key=="Difficulty2" || key=="Difficulty3" ||
+                key=="DIFFICULTY_NAME_EXTREME")
                 result.emplace(key,value);
         }
     }

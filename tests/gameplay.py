@@ -196,6 +196,22 @@ do
         hooks.FaceTargetOrPlayer[2](ctx)
         assert(yaw==nil,'override during a combat action')
     end
+    a.inspectAt=100
+    function bot:IsValid() return true end
+    function bot:IsBehaviourLocked() return false end
+    function bot:IsFlinched() return false end
+    function bot:GetDontMove() return false end
+    function bot:AddMovementInput() error('overrode native motion') end
+    bot.state='Flee From Target'
+    assert(animateEnemy(a,1) and not a.walking)
+    bot.state,bot.name='Base','LampreyBiteDiveOut'
+    assert(animateEnemy(a,1) and not a.walking)
+    bot.name='Movement'
+    a.attack={IsValid=bot.IsValid,IsAttacking=function() return true end}
+    assert(animateEnemy(a,1),'native ability interrupted')
+    a.direction=v
+    steer({active={a}})
+    assert(not a.direction)
     phase='idle'
     bot.state='Base'
     guard[1](ctx)
@@ -257,6 +273,273 @@ do
     arena.nodes,grid=originalNodes,originalGrid
 end
 
+-- A regular portal gets first claim on its pawn. Track a new native summon
+-- once, without spending another slot from the parent's wave quota.
+do
+    local oldFind=FindAllOf
+    local function npc(id,z)
+        local o={IsValid=function() return true end,
+                 CapsuleComponent={GetScaledCapsuleHalfHeight=function() return 80 end}}
+        function o:GetAddress() return id end
+        function o:GetFName() return {ToString=function() return 'test' end} end
+        function o:IsDead() return false end
+        function o:K2_GetActorLocation() return pos(arena.nodes[1],z) end
+        function o:ForceAwareness() self.aware=true end
+        function o:GetComponentByClass() return nil end
+        return o
+    end
+    for _,parent in ipairs({'AspiringChampion','GreatUncleanOne'}) do
+        local s={active={},agents={},clock=1}
+        local summoned,normal,host=npc(1,80),npc(2,80),npc(3,-Z)
+        FindAllOf=function(cls)
+            assert(cls==summons[parent].class)
+            return {summoned,normal,host}
+        end
+        watchSummons(s,{job={tag='faction.'..parent}})
+        updateSummons(s)
+        assert(#s.active==0)
+        s.agents[2]={bot=normal}
+        for i=2,4 do s.clock=i updateSummons(s) end
+        local a=s.active[1]
+        assert(#s.active==1 and s.agents[1]==a and a.half==80)
+        assert(a.job.tag==summons[parent].tag and a.job.summoned and not blocking(a.job))
+        assert(summoned.aware and not normal.aware and not host.aware)
+        s.clock=30
+        updateSummons(s)
+        assert(not s.summons)
+    end
+    FindAllOf=oldFind
+end
+
+-- Miniature loot uses a separate Horde roll. Possession is a replacement,
+-- and a native Horde host would already have rolled its own drops.
+do
+    local originalPickup,character=pickup,selected
+    local items={}
+    for _,pool in pairs(arena.deathLoot) do
+        for _,name in ipairs(pool) do
+            local malum,nyra={},{}
+            selected='Boltgun.Player.Character.Malum'
+            configure(malum,name)
+            selected='Boltgun.Player.Character.Nyra'
+            configure(nyra,name)
+            assert(malum.PickupSize==1 and nyra.PickupSize==1)
+            if malum.PickupType==6 then
+                assert(nyra.PickupType==5 and nyra.WeaponSlot==10-malum.SpecialAmmoType)
+            else
+                assert(malum.PickupType==3 and malum.RelicType==nyra.RelicType)
+            end
+            items[name]=true
+        end
+    end
+    local sp={IsValid=function() return true end}
+    function sp:GetSpawnedPickup() return self.item end
+    function sp:K2_DestroyActor() self.removed=true end
+    local count=0
+    pickup=function(_,point,name)
+        assert(items[name] and point[3]==arena.nodes[1][3]+64)
+        count=count+1
+        return sp
+    end
+    local pool=arena.deathLoot.PlagueToad
+    local rate=pool.chance
+    local s,a={},{job={tag='Nurgle.PlagueToad'}}
+    pool.chance=1
+    enemyDrop(s,nil,a)
+    a.ground=1 a.possessed=true
+    enemyDrop(s,nil,a)
+    a.possessed=false s.nativeHorde=true
+    enemyDrop(s,nil,a)
+    s.nativeHorde=false pool.chance=0
+    enemyDrop(s,nil,a)
+    assert(count==0)
+    pool.chance=1
+    enemyDrop(s,nil,a)
+    assert(count==1 and s.drops[1]==sp)
+    sp.item=sp
+    retireDrops(s)
+    assert(#s.drops==1)
+    sp.item=nil
+    retireDrops(s)
+    assert(#s.drops==0 and sp.removed)
+    pool.chance,pickup,selected=rate,originalPickup,character
+end
+
+-- The host has no arena manager for the two relocation abilities. Use the
+-- source cooldown for our movement and never run both versions of the move.
+do
+    local function configured(kind,level,attack)
+        local cfg={bIsEnabled=true,CooldownTime=100,AttackName={ToString=function() return attack end}}
+        local a={kind=kind,attack={AttackDataConfig={ForEach=function(_,fn)
+            fn(1,{get=function() return cfg end})
+        end}}}
+        moves.configure({level=level,clock=5},a)
+        return cfg,a.warpAt
+    end
+    local cfg,at=configured('Terminator',0,'Teleport')
+    assert(not cfg.bIsEnabled and not at)
+    cfg,at=configured('Terminator',1,'Teleport')
+    assert(not cfg.bIsEnabled and at==35)
+    assert(configured('Terminator',0,'Reaper Autocannon\u{a0}').CooldownTime==6)
+    assert(configured('Terminator',3,'Reaper Autocannon').CooldownTime==4)
+    for level=0,3 do
+        cfg,at=configured('LordOfChange',level,'Fly To Position')
+        assert(not cfg.bIsEnabled and at==((level==0 or level==3) and 35 or 50))
+    end
+    assert(configured('LordOfChange',3,'Pink Fire of Tzeentch').CooldownTime==10)
+    assert(configured('GreatUncleanOne',2,'Puke Bile').CooldownTime==5)
+    assert(configured('GreatUncleanOne',3,'Puke Bile').CooldownTime==6)
+    assert(not configured('GreatUncleanOne',3,'Doomsday Bell Toll').bIsEnabled)
+    assert(configured('GreatUncleanOne',2,'Doomsday Bell Toll').bIsEnabled)
+    assert(not configured('ExaltedFlamer',0,'Blue Fire').bIsEnabled)
+    assert(configured('ExaltedFlamer',2,'Blue Fire').bIsEnabled)
+    assert(configured('ExaltedFlamer',2,'Unrelated').CooldownTime==100)
+    assert(configured('Nurgling',3,'Claw Attack Close').CooldownTime==1)
+    assert(configured('Nurgling',2,'Slop Attack').CooldownTime==15)
+    assert(configured('TacticalMarine',0,'Knife').CooldownTime==2)
+    assert(configured('TacticalMarine',3,'Knife').CooldownTime==.5)
+    assert(configured('TacticalMarine',0,'Grenade').CooldownTime==35)
+    assert(configured('TacticalMarine',3,'Grenade').CooldownTime==10)
+    assert(configured('TacticalMarine',2,'Grenade').CooldownTime==100)
+    assert(configured('AspiringChampion',3,'Melee').CooldownTime==1.5)
+    assert(configured('ChosenChampion',3,'Melee').CooldownTime==2)
+end
+
+-- A blocked landing must return control to the visible, collidable pawn.
+do
+    local movement={MovementMode=1}
+    function movement:SetMovementMode(v) self.MovementMode=v end
+    function movement:DisableMovement() self.MovementMode=0 end
+    function movement:StopMovementImmediately() end
+    local start=pos(arena.start,200)
+    local bot={IsValid=function() return true end,CharacterMovement=movement,here=start}
+    function bot:IsDead() return false end
+    function bot:LockEnemyBehaviour() self.locked=true end
+    function bot:UnlockEnemyBehaviour() self.locked=false end
+    function bot:TryPlayAnimationSequence() end
+    function bot:SetActorHiddenInGame(hidden) self.hidden=hidden end
+    function bot:SetActorEnableCollision(collide) self.collision=collide end
+    function bot:K2_SetActorLocation(p) self.here=p end
+    function bot:K2_GetActorLocation() return self.here end
+    function bot:K2_TeleportTo() self.blocked=true return false end
+    for _,kind in ipairs({'LordOfChange','Terminator'}) do
+        local a={kind=kind,bot=bot,half=200,warpCooldown=30}
+        local s={active={a},clock=1}
+        bot.blocked=false
+        local function step(t)
+            s.clock=t
+            assert(moves.warp(s,a,nil,start,bot.here,2500))
+        end
+        step(1)
+        step(1.3)
+        assert(a.transit and a.warpAt==31 and bot.hidden and bot.locked and not bot.collision)
+        if kind=='LordOfChange' then
+            step(4.3)
+            step(5.5)
+            assert(not bot.hidden and bot.here.Z~=nil)
+            step(6.4)
+        else
+            step(2.6)
+        end
+        assert(not a.transit and bot.blocked and not bot.hidden and not bot.locked and bot.collision)
+        assert(movement.MovementMode==1 and bot.here.X==start.X and bot.here.Y==start.Y and bot.here.Z==start.Z)
+    end
+end
+
+-- An animation event may have launched the jump between updates.
+do
+    local movement={IsFalling=function(m) return m.air end}
+    local bot={CharacterMovement=movement,AttackComponent={IsAttacking=function() return false end}}
+    function bot:IsFlinched() return false end
+    function bot:LaunchHop() assert(not self.launched) self.launched=true end
+    function bot:SetIsHopping(hopping) self.hopping=hopping end
+    local a={bot=bot}
+    for _,native in ipairs({true,false}) do
+        bot.launched=false
+        a.hop={launch=.2,timeout=2}
+        movement.air=native
+        assert(moves.finishHop(a,.1) and not bot.launched)
+        assert(moves.finishHop(a,.3) and bot.launched~=native)
+        movement.air=true
+        assert(moves.finishHop(a,1))
+        movement.air=false
+        assert(not moves.finishHop(a,1.5) and not a.hop and not bot.hopping)
+    end
+end
+
+-- Only the real death projectiles can produce split children. Pooled
+-- projectile addresses can be reused on the next Pink Horror death.
+do
+    local pink='Boltgun.Faction.Tzeentch.PinkHorror'
+    local blue='Boltgun.Faction.Tzeentch.BlueHorror'
+    local state={clock=0,queue={},hops={[1]=0}}
+    local floor=arena.nodes[1]
+    local player=pos(floor,130)
+    local function orb(id,owner)
+        local o={bIsPooledInstActive=true,vz=-600,at=pos(floor,35),owner=owner}
+        function o:IsValid() return true end
+        function o:GetAddress() return id end
+        function o:GetOwner() return self.owner end
+        function o:GetVelocity() return {Z=self.vz} end
+        function o:K2_GetActorLocation() return self.at end
+        function o:DeactivateProjectile()
+            assert(not self.bHidden,'retired the same projectile twice')
+            self.bHidden=true
+        end
+        return o
+    end
+    local first,second=orb(10),orb(20)
+    local a,b,other=orb(1,first),orb(2,first),orb(3,second)
+    local oldFind=FindAllOf
+    FindAllOf=function(class)
+        assert(class=='BP_SpawnBlueHorror_Projectile_C')
+        return {a,b,other}
+    end
+    local function step(t)
+        state.clock=t
+        updateSplits(state,player)
+    end
+    watchSplit(state,{address=20,job={tag=blue}})
+    assert(not state.splits)
+    watchSplit(state,{address=10,job={tag=pink}})
+    step(.2)
+    assert(#state.queue==0,'spawned before impact')
+    a.vz,b.vz,other.vz=600,600,600
+    b.at=pos(floor,340)
+    step(.4)
+    assert(#state.queue==1 and a.bHidden and not other.bHidden,'wrong projectile consumed')
+    b.at,b.vz=pos(floor,40),-500
+    step(.6)
+    b.vz=500
+    step(.8)
+    step(1)
+    assert(#state.queue==2 and b.bHidden and not state.splits)
+    for _,job in ipairs(state.queue) do
+        assert(job.tag==blue and job.split and not job.group and not blocking(job))
+        for axis=1,3 do assert(job.fixed[axis]==floor[axis]) end
+    end
+    a.owner,a.bHidden,a.vz=second,false,-600
+    other.vz=-600
+    watchSplit(state,{address=20,job={tag=pink}})
+    step(1.2)
+    other.SuccessfullySpawnedNPC=true
+    a.vz,other.vz=200,200
+    step(1.4)
+    assert(#state.queue==3 and a.bHidden and not other.bHidden and not state.splits,
+           'missed a pooled orb or duplicated a native spawn')
+    b.bHidden,b.vz=false,-400
+    watchSplit(state,{address=10,job={tag=pink}})
+    step(2)
+    b.owner,b.vz=second,400
+    step(2.2)
+    assert(not b.bHidden and #state.queue==3,'consumed a reassigned projectile')
+    watchSplit(state,{address=30,job={tag=pink}})
+    step(3)
+    step(10)
+    assert(#state.queue==3 and not state.splits,'invented children without projectiles')
+    FindAllOf=oldFind
+end
+
 -- Check that routes never enter a shut door. Simulate opening each room
 -- and follow every chosen start to the player without jumping floors.
 do
@@ -275,6 +558,18 @@ do
     end
     local player=pos(arena.podium,115)
     flow(nav,nearest(player))
+    assert(#arena.teleports==22 and #arena.flyingTeleports==10)
+    nav.active={}
+    local here=pos(arena.start)
+    for i=1,22 do
+        local goal=moves.destination(nav,here)
+        if not goal then break end
+        assert(nav.hops[nearest(pos(goal),nil,0)] and (here.X-goal[1])^2+(here.Y-goal[2])^2>1200^2)
+        for _,a in ipairs(nav.active) do assert(a.transit.goal~=goal) end
+        nav.active[i]={transit={goal=goal}}
+    end
+    assert(#nav.active>0 and not moves.destination(nav,here))
+    nav.active={}
     assert(#arena.spawns == 22 and #arena.boss == 4 and #arena.flying == 9)
     for _,point in ipairs(arena.spawns) do
         local i=assert(nearest(pos(point),nav.hops,200), 'unreachable ground spawn')
@@ -546,7 +841,7 @@ def main():
     lua.execute(MOCKS)
     # A separate function gives the test its own Lua register budget.
     lua.execute(script + "\nlocal function check()\n" + TEST + "\nend\ncheck()", name="@generated/main.lua")
-    print("Passed 12 rounds, 48 normal waves, four simultaneous boss events, 11 intermissions, three key rooms, gated routes and spawn retries.")
+    print("Passed 12 rounds, 48 normal waves, four simultaneous boss events, 11 intermissions, three key rooms, gated routes, attack settings, jumps, loot, summons, Pink Horror splits and spawn retries.")
 
 
 if __name__ == "__main__":

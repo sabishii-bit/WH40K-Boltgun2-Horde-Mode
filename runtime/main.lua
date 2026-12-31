@@ -124,6 +124,9 @@ local function overlay(w,widget)
     log("Bound Horde stats, countdown and purge display")
     return ui
 end
+local function elapsed(s)
+    return s.started and math.max(0,s.clock-s.started) or 0
+end
 local function display(s,w,p)
     if not s.ui then
         local widget=hud(p)
@@ -131,7 +134,7 @@ local function display(s,w,p)
         s.ui=overlay(w,widget)
     end
     local ui=s.ui
-    local seconds=s.started and math.floor(s.clock-s.started) or 0
+    local seconds=math.floor(elapsed(s))
     if ui.seconds~=seconds or ui.index~=s.index or ui.count~=s.kills then
         ui.round:SetText(FText(label("Round").." "..s.index))
         ui.timer:SetText(FText(("%02d:%02d"):format(seconds//60,seconds%60)))
@@ -1021,16 +1024,25 @@ local function guardPause()
     end
 end
 local session
+local results={}
 local deathUI=uiRoot.."Death/WB_Death.WB_Death_C"
 local restartEvent="BndEvt__WB_Death_Button_RestartLevel_K2Node_ComponentBoundEvent_5_CommonButtonBaseClicked__DelegateSignature"
 local deathHook=false
-local function layoutDeath(widget)
+local function layoutDeath(widget,real)
     if not session or not suspended then return end
     hideCampaignWidget(widget.Button_LoadLastSave,true)
-    local button=widget.Button_RestartLevel
-    if valid(button) and active(widget) and session.deathMenu~=widget:GetAddress() then
-        button:SetUserFocus(H.GetPlayerController())
+    if not real or not active(widget) then return end
+    if session.deathMenu~=widget:GetAddress() then
+        results.clear(session)
         session.deathMenu=widget:GetAddress()
+        session.resultFocus=nil
+        local ok,panel=pcall(results.create,widget,session,real)
+        if ok then session.panel=panel else log("Game Over stats: "..tostring(panel)) end
+    end
+    local button=widget.Button_RestartLevel
+    if not session.panel and not session.resultFocus and valid(button) then
+        session.resultFocus=true
+        button:SetUserFocus(H.GetPlayerController())
         log("Game Over awaiting selection")
     end
 end
@@ -1048,6 +1060,7 @@ local function prepareDeath()
         -- The button already calls RestartCurrentLevel. Keep campaign saves
         -- suspended across travel and let the new pawn start a fresh round.
         log("Restarting Horde as "..selected.." difficulty "..level)
+        results.clear(session)
         travelWorld=session.world
         travelAt=H.GetGameplayStatics():GetRealTimeSeconds(H.GetWorld())
         session,sourceActor,cardAddress=nil,nil,nil
@@ -1157,6 +1170,161 @@ local function protect(fn,...)
     local ok,why=pcall(fn,...)
     if not ok then log("Audio: "..tostring(why)) end
     return ok
+end
+
+-- W_UI_17_Level_Complete_Horde uses the same counters as the live HUD.
+-- Keep values independent of the pawn, which can disappear before WB_Death.
+function results.snapshot(s)
+    local difficulties={"Difficulty1","Difficulty2","Difficulty3","DIFFICULTY_NAME_EXTREME"}
+    local kills=s.kills or 0
+    -- A simultaneous kill can land between the last combat tick and death.
+    for _,a in ipairs(s.active or {}) do
+        if not a.possessed and valid(a.bot) and a.bot:IsDead() then kills=kills+1 end
+    end
+    return {s.index,elapsed(s),kills,labels[difficulties[(s.level or level)+1]]}
+end
+function results.value(i,total,alpha)
+    if i==4 then return alpha>=1 and total:upper() or "" end
+    if i==2 then
+        local cs=math.floor(total*alpha*100+1e-6)
+        return ("%02d:%02d.%02d"):format(cs//6000,cs//100%60,cs%100)
+    end
+    local n=tostring(math.floor(total*alpha))
+    return (n:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,",""))
+end
+function results.clear(s)
+    local ui=s and s.panel
+    if not ui then return end
+    s.panel=nil
+    if valid(ui.buttons) then ui.buttons:SetVisibility(ui.visibility) end
+    if valid(ui.root) then ui.root:RemoveFromParent() end
+end
+function results.create(widget,s,real)
+    local canvas=widget.Backdrop_PlaceholderDeathRedOverlay:GetParent()
+    local tree=widget.Button_RestartLevel:GetOuter()
+    local function make(kind)
+        return StaticConstructObject(StaticFindObject("/Script/UMG."..kind),tree)
+    end
+    local buttons=widget.Button_RestartLevel:GetParent()
+    local ui={widget=widget,buttons=buttons,visibility=buttons:GetVisibility(),rows={},
+              stage=1,start=real+2.5,values=s.final,root=make("ScaleBox")}
+    local function fit(box)
+        box:SetStretch(2) -- ScaleToFit
+        box:SetStretchDirection(1) -- DownOnly
+    end
+    fit(ui.root)
+    ui.root:SetVisibility(3)
+    local size=make("SizeBox")
+    size:SetWidthOverride(996)
+    size:SetHeightOverride(640)
+    local center=ui.root:AddChild(size)
+    center:SetHorizontalAlignment(2)
+    center:SetVerticalAlignment(2)
+    local body=make("CanvasPanel")
+    size:AddChild(body)
+    local function place(o,x,y,w,h)
+        local slot=body:AddChildToCanvas(o)
+        slot:SetPosition({X=x,Y=y})
+        slot:SetSize({X=w,Y=h})
+    end
+    local function gradient(i)
+        local name="MM_UMG_FontGradient"..i
+        return load("/Game/SA/UI/Fonts/"..name.."."..name)
+    end
+    local ivory,gold=gradient(1),gradient(2)
+    local function text(str,x,y,width,height,pt,align,material)
+        local t=make("TextBlock")
+        t:SetFont(widget.T_Header_YouDied.Font)
+        t.Font.Size=pt
+        t.Font.FontMaterial=material
+        t:SetColorAndOpacity({SpecifiedColor={R=1,G=1,B=1,A=1},ColorUseRule=0})
+        t:SetShadowColorAndOpacity({R=0,G=0,B=0,A=.9})
+        t:SetShadowOffset({X=2,Y=3})
+        t:SetText(FText(str))
+        local fitText=make("ScaleBox")
+        fit(fitText)
+        local slot=fitText:AddChild(t)
+        slot:SetHorizontalAlignment(align)
+        slot:SetVerticalAlignment(2)
+        place(fitText,x,y,width,height)
+        return t
+    end
+    text(label("EndFail"):upper(),0,0,996,136,80,2,ivory)
+    -- Reuse the backing and metal edges already mounted for the Horde HUD.
+    if s.ui then
+        for i,b in ipairs({{157,462},{150,16},{611,16}}) do
+            local image=make("Image")
+            image:SetBrush(s.ui.images[i].Brush)
+            place(image,0,b[1],996,b[2])
+        end
+    end
+    local captions={label("RoundReached"),label("TimeElapsed"),label("EnemiesKilled"),labels.Difficulty}
+    assert(captions[4] and s.final[4],"Missing Horde difficulty labels")
+    for i,name in ipairs(captions) do
+        local y=180+(i-1)*106
+        text(name:upper(),42,y,444,100,55,1,ivory)
+        ui.rows[i]=text("",510,y,444,100,55,3,gold)
+    end
+    -- Keep the sequel's native button column, input routing and footer.
+    local slot=canvas:AddChildToCanvas(ui.root)
+    slot:SetAnchors({Minimum={X=0,Y=0},Maximum={X=1,Y=1}})
+    slot:SetOffsets({Left=648,Top=40,Right=40,Bottom=40})
+    slot:SetZOrder(1)
+    log(("Horde results: round %d, time %s, kills %d, %s"):format(
+        s.final[1],results.value(2,s.final[2],1),s.final[3],s.final[4]))
+    return ui
+end
+
+-- Use real time only for the reveal. WB_Death pauses world time.
+results.duration={.5,1.5,1,1,.5}
+function results.advance(ui,real,skip,play)
+    if ui.done then return end
+    if not ui.open then
+        ui.open=true
+        play("UI_LevelCompleteScreenOpen")
+        ui.buttons:SetVisibility(2) -- Hidden, preserving the native footprint
+    end
+    while skip or real>=ui.start do
+        local i=ui.stage
+        local duration=results.duration[i]
+        local alpha=skip and 1 or math.min(1,(real-ui.start)/duration)
+        if i==5 then
+            if alpha<1 then return end
+            ui.done=true
+            ui.buttons:SetVisibility(ui.visibility)
+            ui.widget.Button_QuitMenu:SetUserFocus(H.GetPlayerController())
+            log("Game Over awaiting selection")
+            return
+        end
+        local value=results.value(i,ui.values[i],alpha)
+        if ui.last~=value then
+            ui.rows[i]:SetText(FText(value))
+            ui.last=value
+        end
+        if alpha<1 then
+            if i==2 or i==3 then
+                local tick=math.floor(alpha*(i==2 and 20 or 15))
+                if tick~=ui.tick then play("UI_MissionCounter_Cue") ui.tick=tick end
+            end
+            return
+        end
+        play("UI_MissionStatsGenericHit_Cue")
+        ui.stage,ui.tick,ui.last=i+1,nil,nil
+        ui.start=(skip and real or ui.start+duration)+.5
+        if skip then return end
+    end
+end
+function results.update(s,w,real)
+    local ui=s.panel
+    if not ui or ui.done or not active(ui.widget) then return end
+    local controller=H.GetPlayerController()
+    -- The loader can tick more than once in the same input frame.
+    local pressed=valid(controller) and controller:WasInputKeyJustPressed({KeyName=FName("AnyKey")})
+    local skip=pressed and not ui.pressed
+    ui.pressed=pressed
+    results.advance(ui,real,skip,function(key)
+        if s.audio then protect(nativeCue,w,key) end
+    end)
 end
 local function closeEffects(s)
     if s and s.effects then
@@ -1350,7 +1518,15 @@ end
 
 local function steer(s)
     for _,a in ipairs(s.active) do
-        if a.direction and valid(a.bot) then a.bot:AddMovementInput(a.direction,1,true) end
+        if a.direction and valid(a.bot) then
+            -- Attacks can start between two navigation updates.
+            if valid(a.attack) and a.attack:IsAttacking() then
+                a.direction=nil
+                a.walking=false
+            else
+                a.bot:AddMovementInput(a.direction,1,true)
+            end
+        end
     end
 end
 
@@ -1425,8 +1601,11 @@ local function animateEnemy(a,t)
     local attack=state:find("Attack") or seq:lower():find("attack")
     local v=bot:GetVelocity()
     local moving=v.X*v.X+v.Y*v.Y+(a.fly and v.Z*v.Z or 0)>45^2
-    local busy=bot:IsBehaviourLocked() or bot:IsFlinched() or attack or state=="Taunt"
-        or (a.visual and bot.AttackComponent:IsAttacking())
+    -- Some native attacks continue after the state changes back to Base.
+    -- Never drive a retreat towards its target or interrupt a Screamer dive.
+    local busy=bot:IsBehaviourLocked() or bot:GetDontMove() or bot:IsFlinched() or attack or state=="Taunt"
+        or state=="Flee From Target" or seq:find("^Taunt") or seq:find("^LampreyBite")
+        or (valid(a.attack) and a.attack:IsAttacking())
     a.walking=moving and not busy
     if t>=(a.inspectAt or 0) then
         a.inspectAt=t+2
@@ -1549,11 +1728,191 @@ local function escapeDue(a,t,hp)
     for _,change in ipairs(history) do damage=damage+change.damage end
     return damage>=a.bot.MaxHealth*.15
 end
-local function warpEffect(w,point,path)
+local function spawnEffect(w,point,path)
     local lib=StaticFindObject("/Script/Niagara.Default__NiagaraFunctionLibrary")
     local fx=load("/Game/SA/Art/FX/"..path.."."..path:match("[^/]+$"))
     local comp=lib:SpawnSystemAtLocation(w,fx,point,rot(),{X=1,Y=1,Z=1},true,true,0,false)
-    assert(valid(comp),"No teleport effect")
+    assert(valid(comp),"No effect for "..path)
+end
+-- The host encounter manager has no arena at this elevation. Project only
+-- teleport-safe ground zones onto the connected floor, keeping each landing
+-- inside its authored radius. Reserve a landing while it is telegraphed.
+local moves={}
+-- Match only the local pawn's attacks. The two games differ in case and
+-- trailing nonbreaking spaces. Leave unrelated attacks and class defaults
+-- alone. The two arena actions below have to use our floor graph.
+function moves.configure(s,a)
+    local timing=arena.attackTiming[a.kind]
+    if not timing then return end
+    -- A difficulty child can inherit individual timers from its parent.
+    local overrides=s.level==0 and timing.easy or s.level==3 and timing.extreme
+    local data={}
+    for _,settings in ipairs({timing.base,overrides or nil}) do
+        for name,value in pairs(settings) do
+            data[name:lower():gsub("[^a-z0-9]","")]=value
+        end
+    end
+    local transfer=a.kind=="Terminator" and "teleport" or a.kind=="LordOfChange" and "flytoposition"
+    if transfer and data[transfer] then
+        a.warpCooldown=data[transfer]
+        a.warpAt=s.clock+a.warpCooldown
+    end
+    a.attack.AttackDataConfig:ForEach(function(_,entry)
+        local cfg=entry:get()
+        local name=cfg.AttackName:ToString():lower():gsub("[^a-z0-9]","")
+        local value=data[name]
+        if value~=nil then
+            if value==false or name==transfer then
+                cfg.bIsEnabled=false
+            else
+                cfg.CooldownTime=value
+            end
+        end
+    end)
+end
+function moves.destination(s,here)
+    local candidates={}
+    for _,zone in ipairs(arena.teleports) do
+        local b=arena.nodes[nearest(pos(zone),s.hops,0)]
+        if b and math.abs(b[3]-zone[3])<80 and (b[1]-zone[1])^2+(b[2]-zone[2])^2<=zone.radius^2
+            and (here.X-b[1])^2+(here.Y-b[2])^2>1200^2 then
+            local free=true
+            for _,other in ipairs(s.active) do
+                if (other.transit and other.transit.goal==b) or (other.cast and other.cast.warp==b) then
+                    free=false break
+                end
+            end
+            if free then candidates[#candidates+1]=b end
+        end
+    end
+    if #candidates>0 then return candidates[math.random(#candidates)] end
+end
+function moves.sound(w,point,folder,key)
+    local path="/Game/Audio/ImplementedAssets/Enemies/"..folder.."/"..key.."/"..key.."_Cue"
+    local cue=load(path.."."..key.."_Cue")
+    H.GetGameplayStatics():SpawnSoundAtLocation(w,cue,point,rot(),1,1,0,nil,nil,true)
+end
+function moves.restore(a)
+    local bot,d=a.bot,a.transit
+    if not d then return end
+    if valid(bot) then
+        bot:SetActorHiddenInGame(false)
+        bot:SetActorEnableCollision(true)
+        if not bot:IsDead() then
+            bot.CharacterMovement:SetMovementMode(d.mode,0)
+            bot:UnlockEnemyBehaviour()
+        end
+    end
+    a.transit=nil
+    a.sample=nil
+    a.stuck=0
+end
+function moves.warp(s,a,w,player,here,distance)
+    local bot,t,d=a.bot,s.clock,a.transit
+    local flight=a.kind=="LordOfChange"
+    local effect=flight and "Enemies/LordOfChange/NS_FX_FeathersBoom" or "Player/Weapons/HandGrenades/NS_VortexTeleport"
+    if not d then
+        if distance>(flight and 6000 or 10000) then return false end
+        local goal=moves.destination(s,here)
+        if not goal then a.warpAt=t+2 return false end
+        a.warpAt=t+a.warpCooldown
+        d={start=t,goal=goal,mode=bot.CharacterMovement.MovementMode,
+           origin={X=here.X,Y=here.Y,Z=here.Z}}
+        a.transit=d
+        bot:LockEnemyBehaviour()
+        bot.CharacterMovement:StopMovementImmediately()
+        bot.CharacterMovement:DisableMovement()
+        bot:TryPlayAnimationSequence(flight and "FlightLaunch" or "TeleportOut",true,0,false)
+        pcall(moves.sound,w,here,a.kind,flight and "LordOfChangeLaunchPosition" or "TerminatorTeleportationCharge")
+        log(a.kind.." began arena reposition")
+    end
+    a.walking=false
+    local elapsed=t-d.start
+    local point=pos(d.goal,a.half+2)
+    if flight and elapsed<.25 then
+        local p=d.origin
+        bot:K2_SetActorLocation({X=p.X,Y=p.Y,Z=p.Z+500*elapsed/.25},true,{},false)
+        return true
+    end
+    if not d.departed then
+        d.departed=true
+        pcall(spawnEffect,w,here,effect)
+        bot:SetActorHiddenInGame(true)
+        bot:SetActorEnableCollision(false)
+    end
+    if flight and elapsed<3.25 then return true end
+    if not d.warned then
+        d.warned=t
+        pcall(spawnEffect,w,pos(d.goal),flight and "Enemies/LordOfChange/NS_FX_LoC_PowerupFlight"
+                                              or "NPCs/ServoSkull/NS_ServoSkull_Teleport")
+    end
+    local warned=t-d.warned
+    if warned<(flight and 1 or 1.5) then return true end
+    if flight and warned<2 then
+        point.Z=point.Z+500*(2-warned)
+        bot:K2_SetActorLocation(point,false,{},false)
+        if not d.descending then
+            d.descending=true
+            bot:SetActorHiddenInGame(false)
+            bot:TryPlayAnimationSequence("Flight",true,0,false)
+        end
+        return true
+    end
+    bot:SetActorEnableCollision(true)
+    local landed=bot:K2_TeleportTo(point,rot(math.deg(math.atan(player.Y-point.Y,player.X-point.X))))
+    if not landed then bot:K2_SetActorLocation(d.origin,false,{},true) end
+    moves.restore(a)
+    local at=bot:K2_GetActorLocation()
+    pcall(spawnEffect,w,at,effect)
+    if not landed then log(a.kind.." landing blocked") return true end
+    bot:FacePlayer(true)
+    if flight then bot:TryPlayAnimationSequence("FlightLand",true,0,false) end
+    pcall(moves.sound,w,at,a.kind,flight and "LordOfChangeLandPosition" or "TerminatorTeleportationSting")
+    log(("%s landed %.0f %.0f %.0f"):format(a.kind,at.X,at.Y,at.Z-Z-a.half))
+    local radius=flight and 500 or 200
+    if math.abs(player.Z-at.Z+a.half)<500 and (player.X-at.X)^2+(player.Y-at.Y)^2<radius^2 then
+        H.GetGameplayStatics():ApplyDamage(H.GetPlayer(),flight and 50 or 20,bot:GetController(),bot,nil)
+    end
+    return true
+end
+-- CanHopToDestination rejects the detached floor. Choose a clear, reachable
+-- landing short of the player and use the toad's native arc and jump action.
+function moves.hop(s,a,player,loc,distance)
+    local bot=a.bot
+    local small=a.kind=="LesserPlagueToad"
+    if not a.visible or distance<(small and 300 or 750) or distance>2500 or
+        bot.CharacterMovement:IsFalling() or bot:IsHopping() or bot.TimeUntilNextHop>0 then return false end
+    local gap=math.min(260,distance*.4)
+    local goal={X=player.X+(loc.X-player.X)*gap/distance,Y=player.Y+(loc.Y-player.Y)*gap/distance,Z=player.Z}
+    local b=arena.nodes[nearest(goal,s.hops)]
+    if not b or math.abs(b[3]+Z+a.half-loc.Z)>100 or (b[1]-goal.X)^2+(b[2]-goal.Y)^2>180^2 then return false end
+    local hop=bot:CalculateHopVelocity(pos(b,a.half+2))
+    if not (hop.HopTime>0 and hop.HopTime<3 and hop.HopVelocity.Z>0) then return false end
+    a.hopAt=s.clock+(small and 5 or 4)
+    a.hop={launch=s.clock+.2,timeout=s.clock+hop.HopTime+1}
+    a.walking=false
+    bot:FacePlayer(true)
+    bot.CurrentHopData=hop
+    bot:SetIsHopping(true)
+    bot:TryPlayHopAnimation()
+    return true
+end
+function moves.finishHop(a,t)
+    local bot,hop=a.bot,a.hop
+    local airborne=bot.CharacterMovement:IsFalling()
+    if airborne then hop.airborne=true end
+    if not hop.launched and t>=hop.launch then
+        hop.launched=true
+        if not airborne and not hop.airborne and not bot:IsFlinched() and not bot.AttackComponent:IsAttacking() then
+            bot:LaunchHop()
+        end
+    end
+    if (hop.airborne and not airborne) or t>=hop.timeout then
+        a.hop=nil
+        bot:SetIsHopping(false)
+        return false
+    end
+    return true
 end
 local function bossCast(s,a,player,w)
     local t,bot=s.clock,a.bot
@@ -1568,8 +1927,8 @@ local function bossCast(s,a,player,w)
             local old=bot:K2_GetActorLocation()
             if (dest.X-player.X)^2+(dest.Y-player.Y)^2>600^2 and bot:K2_TeleportTo(dest,rot()) then
                 local path="Player/Weapons/HandGrenades/NS_VortexTeleport"
-                pcall(warpEffect,w,old,path)
-                pcall(warpEffect,w,dest,path)
+                pcall(spawnEffect,w,old,path)
+                pcall(spawnEffect,w,dest,path)
                 sorcererSound(w,dest,"SorcererTerminatorTeleportationSting")
                 bot:FacePlayer(true)
                 a.cast={name="TeleportArrive",finish=t+sourceActor.clips.TeleportArrive.length}
@@ -1607,11 +1966,10 @@ local function bossCast(s,a,player,w)
         bot:GetActiveStateName_Aware():ToString()~="Base" then return false end
     if s.level>0 and (damaged or t>=a.teleportAt) and t>=(a.tryWarp or 0) then
         a.tryWarp=t+2
-        local view=currentView(w)
-        local point=spawnPoint(s,arena.boss,player,false,view,nil,400)
         local here=bot:K2_GetActorLocation()
-        if point and (point[1]-here.X)^2+(point[2]-here.Y)^2>1200^2 then
-            warpEffect(w,pos(point),"NPCs/ServoSkull/NS_ServoSkull_Teleport")
+        local point=moves.destination(s,here)
+        if point and (point[1]-player.X)^2+(point[2]-player.Y)^2>600^2 then
+            spawnEffect(w,pos(point),"NPCs/ServoSkull/NS_ServoSkull_Teleport")
             sorcererSound(w,here,"SorcererTerminatorTeleportationCharge")
             a.cast={name="ForceStaff",finish=t+1.5,warp=point}
             if damaged then a.damagedAt=t+10 else a.teleportAt=t+45 end
@@ -1653,6 +2011,7 @@ local function guide(s,a,player,w)
     local dx,dy,dz=player.X-loc.X,player.Y-loc.Y,player.Z-loc.Z
     local distance=math.sqrt(dx*dx+dy*dy+dz*dz)
     a.direction=nil
+    if a.transit then return moves.warp(s,a,w,player,loc,distance) end
     if loc.Z<Z-450 then
         if t<(a.fallAt or 0) then return end
         a.fallAt=t+.25
@@ -1674,8 +2033,9 @@ local function guide(s,a,player,w)
             a.noSight=not ok
         end
     end
-    local n=nearest(loc,s.hops,a.fly and 420 or 135)
+    local n=nearest(loc,s.hops,a.fly and 420 or a.half)
     a.onGraph=n~=nil or a.fly~=nil
+    a.ground=n or a.ground
     if s.index==12 and n and not a.job.revived and canRaise[a.job.tag:match("[^.]+$")] then
         a.floorNode=n
     end
@@ -1690,10 +2050,15 @@ local function guide(s,a,player,w)
             return
         end
     end
+    if a.hop and moves.finishHop(a,t) then return end
     if animateEnemy(a,t) then return end
+    if (a.warpAt or a.hopAt) and bot:GetActiveStateName_Aware():ToString()=="Base" then
+        if a.warpAt and t>=a.warpAt and moves.warp(s,a,w,player,loc,distance) then return end
+        if a.hopAt and t>=a.hopAt and moves.hop(s,a,player,loc,distance) then return end
+    end
     -- Keep melee and close-range shooting under native control. A unit
     -- directly below the player still needs to seek the next stairwell.
-    local close=a.fly and 680 or 240
+    local close=a.fly and 680 or a.hopAt and 500 or 240
     if distance<close and math.abs(dz)<(a.fly and 450 or 170) and (a.visible or distance<175) then
         a.sample=nil
         return
@@ -1792,6 +2157,8 @@ local special={Dragonfire=1,Kraken=2,Vengeance=3}
 local function configure(d,name)
     local nyra=selected=="Boltgun.Player.Character.Nyra"
     local kind,item=name:match("^BP_(%w+)Pickup_(.+)$")
+    local mini=item:match("_Mini$")~=nil
+    if mini then item=item:sub(1,-6) end
     local size=name:match("Small$") and 1 or name:match("Medium$") and 2 or 3
     d.PickupSize=0
     if kind=="Health" or kind=="Faith" then
@@ -1799,7 +2166,7 @@ local function configure(d,name)
         d.PickupSize=size
     elseif kind=="Relic" then
         d.PickupType=3
-        d.PickupSize=3
+        d.PickupSize=mini and 1 or 3
         d.RelicType=assert(relics[item],name)
     elseif kind=="Weapon" then
         d.PickupType=4
@@ -1811,7 +2178,7 @@ local function configure(d,name)
         d.WeaponSlot=assert(slots[base],name)
     elseif kind=="BoltgunSpecialAmmo" then
         local id=assert(special[item],name)
-        d.PickupSize=3
+        d.PickupSize=mini and 1 or 3
         if nyra then d.PickupType=5 d.WeaponSlot=10-id
         else d.PickupType=6 d.SpecialAmmoType=id end
     elseif kind=="GrenadeAmmo" then
@@ -1847,6 +2214,32 @@ local function pickup(w,b,name)
     end
     a:SetPickupMovementEnabled(true)
     return sp
+end
+-- HiveCity runs as a campaign map. Its regular drops don't run the
+-- separate HordeDeathPickups roll from the original enemy's core data.
+local function enemyDrop(s,w,a)
+    if s.nativeHorde or a.possessed or not a.ground then return end
+    local pool=arena.deathLoot[a.job.tag:match("[^.]+$")]
+    if not pool or math.random()>=pool.chance then return end
+    local b=arena.nodes[a.ground]
+    local name=pool[math.random(#pool)]
+    local ok,sp=pcall(pickup,w,{b[1],b[2],b[3]+64,0},name)
+    if not ok then log("Horde drop unavailable: "..tostring(sp)) return end
+    if valid(sp) then
+        s.drops=s.drops or {}
+        table.insert(s.drops,sp)
+        log("Horde drop "..name)
+    end
+end
+local function retireDrops(s)
+    if not s.drops then return end
+    for i=#s.drops,1,-1 do
+        local sp=s.drops[i]
+        if not valid(sp) or not valid(sp:GetSpawnedPickup()) then
+            if valid(sp) then sp:K2_DestroyActor() end
+            table.remove(s.drops,i)
+        end
+    end
 end
 local function near(player,b,radius)
     return (player.X-b[1])^2+(player.Y-b[2])^2+(player.Z-Z-b[3])^2<radius^2
@@ -2268,6 +2661,7 @@ local function begin(w,p)
     props(session,w)
     session.triggers={}
     session.level=level
+    session.nativeHorde=commonLibrary():IsHordeMode(w)
     for i,e in ipairs(arena.encounters) do
         local entry={}
         if e.corpse then
@@ -2332,6 +2726,136 @@ local function presence(s,p,player)
         end
     end
 end
+-- The dying state fires its own projectiles. Only watch those it actually
+-- emits, since a kill can interrupt the split. The orbs are pooled, so their
+-- identities are valid for this parent and this flight only.
+local function watchSplit(s,a)
+    if a.job.tag~="Boltgun.Faction.Tzeentch.PinkHorror" then return end
+    s.splits=s.splits or {}
+    s.splits[a.address]={orbs={},count=0,scanUntil=s.clock+3}
+end
+local function findSplitOrbs(s)
+    for _,orb in ipairs(FindAllOf("BP_SpawnBlueHorror_Projectile_C") or {}) do
+        if valid(orb) and orb.bIsPooledInstActive and not orb.bHidden then
+            local owner=orb:GetOwner()
+            local split=valid(owner) and s.splits[owner:GetAddress()]
+            local id=orb:GetAddress()
+            if split and split.count<2 and s.clock<split.scanUntil and not split.orbs[id] then
+                split.orbs[id]={actor=orb}
+                split.count=split.count+1
+            end
+        end
+    end
+end
+local function splitLanding(s,flight,owner,player)
+    local orb=flight.actor
+    if not valid(orb) or orb.SuccessfullySpawnedNPC or orb.bHidden or
+        not orb.bIsPooledInstActive or orb.bProjectileMarkedForDeath then return true end
+    local parent=orb:GetOwner()
+    if not valid(parent) or parent:GetAddress()~=owner then return true end
+    -- The native navmesh test has already run when vertical speed reverses.
+    -- Reject wall/prop bounces and let the orb try its next landing.
+    local vz=orb:GetVelocity().Z
+    local bounced=flight.falling and vz>=0
+    flight.falling=vz<0
+    if not bounced then return false end
+    local at=orb:K2_GetActorLocation()
+    local b=arena.nodes[nearest(at,s.hops,10)]
+    if not b or math.abs(at.Z-Z-b[3])>110 or (at.X-b[1])^2+(at.Y-b[2])^2>200^2 then return false end
+    orb:DeactivateProjectile()
+    local yaw=math.deg(math.atan(player.Y-b[2],player.X-b[1]))
+    table.insert(s.queue,1,{tag="Boltgun.Faction.Tzeentch.BlueHorror",split=true,optional=true,
+        fixed={b[1],b[2],b[3],yaw}})
+    return true
+end
+local function updateSplits(s,player)
+    if not s.splits then return end
+    for owner,split in pairs(s.splits) do
+        if split.count<2 and s.clock<split.scanUntil and s.clock>=(s.splitScanAt or 0) then
+            findSplitOrbs(s)
+            s.splitScanAt=s.clock+.12
+        end
+        local pending=split.count<2 and s.clock<split.scanUntil
+        for _,flight in pairs(split.orbs) do
+            if flight.actor then
+                if splitLanding(s,flight,owner,player) then flight.actor=nil else pending=true end
+            end
+        end
+        -- The native projectile lifetime is five seconds.
+        if not pending or s.clock>split.scanUntil+5 then s.splits[owner]=nil end
+    end
+    if not next(s.splits) then s.splits=nil end
+end
+local function splitEffect(w,point)
+    local at=pos(point)
+    local ok,err=pcall(spawnEffect,w,at,"Enemies/PinkHorror/NS_FX_BlueHorrorExplosion")
+    if not ok then log(err) end
+    protect(function()
+        local cue=commonLibrary():GetSoundCue(w,FName("ExaltedFlamerAttackProjectileImpact"))
+        assert(valid(cue),"Missing Blue Horror impact sound")
+        H.GetGameplayStatics():SpawnSoundAtLocation(w,cue,at,rot(),1,1,0,nil,nil,true)
+    end)
+end
+
+local function registerEnemy(s,a,bot)
+    a.bot=bot
+    a.address=bot:GetAddress()
+    a.attack=bot.AttackComponent
+    a.half=bot.CapsuleComponent:GetScaledCapsuleHalfHeight()
+    a.kind=a.job.tag:match("[^.]+$")
+    local configured,why=pcall(moves.configure,s,a)
+    if not configured then log(a.kind.." attack settings unavailable: "..tostring(why)) end
+    if a.kind=="PlagueToad" or a.kind=="LesserPlagueToad" then
+        a.hopAt=s.clock+1
+    end
+    a.onGraph=true
+    s.agents[a.address]=a
+    local ok,err=pcall(lockTarget,bot)
+    if not ok and not s.reportedTarget then s.reportedTarget=true log(err) end
+    bot:ForceAwareness()
+end
+
+-- Some native abilities create pawns without using our BPEnemySpawner.
+-- Watch only the relevant classes during those encounters. A portal can
+-- expose a pawn one update before GetMostRecentlySpawnedEnemy claims it.
+local summons={
+    AspiringChampion={class="BP_Enemy_ChosenChampion_C",tag="Boltgun.Faction.ChaosUndivided.ChosenChampion",delay=4},
+    GreatUncleanOne={class="BP_Enemy_Nurgling01_C",tag="Boltgun.Faction.Nurgle.Nurgling",delay=18}
+}
+local function watchSummons(s,a)
+    local kind=summons[a.job.tag:match("[^.]+$")]
+    if not kind then return end
+    s.summons=s.summons or {}
+    local watch=s.summons[kind] or {seen={}}
+    watch.expires=s.clock+kind.delay
+    s.summons[kind]=watch
+end
+local function updateSummons(s)
+    if not s.summons or s.clock<(s.summonCheck or 0) then return end
+    s.summonCheck=s.clock+.2
+    for kind,watch in pairs(s.summons) do
+        local seen={}
+        for _,bot in ipairs(FindAllOf(kind.class) or {}) do
+            if valid(bot) and not bot.bHidden and not s.agents[bot:GetAddress()] and not bot:IsDead() then
+                local loc=bot:K2_GetActorLocation()
+                if loc.Z>Z-450 and loc.Z<Z+6000 and nearest(loc) then
+                    local id=bot:GetAddress()
+                    if watch.seen[id] then
+                        local a={time=s.clock,job={tag=kind.tag,optional=true,summoned=true}}
+                        registerEnemy(s,a,bot)
+                        table.insert(s.active,a)
+                        log("Tracking summoned "..bot:GetFName():ToString())
+                    else
+                        seen[id]=true
+                    end
+                end
+            end
+        end
+        watch.seen=seen
+        if s.clock>=watch.expires then s.summons[kind]=nil end
+    end
+    if not next(s.summons) then s.summons=nil end
+end
 local function combat(w,p,dt)
     local s=session
     s.clock=s.clock+dt
@@ -2372,6 +2896,7 @@ local function combat(w,p,dt)
     end
     if update then
         secrets(s,w,player)
+        retireDrops(s)
         s.last=t
         flow(s,nearest(player))
     end
@@ -2382,29 +2907,38 @@ local function combat(w,p,dt)
             local bot=a.spawner:GetMostRecentlySpawnedEnemy()
             if valid(bot) then
                 a.bot=bot
-                a.address=bot:GetAddress()
-                a.onGraph=true
-                s.agents[a.address]=a
-                local ok,err=pcall(lockTarget,bot)
-                if not ok and not s.reportedTarget then s.reportedTarget=true log(err) end
-                bot:ForceAwareness()
+                if a.job.split then bot:SetSpawnedFromPinkHorror(true) end
                 bot:SetSpawnPickupsOnDeath(true)
                 if a.job.tag==sorcerer and sourceActor then
                     local installed,why=pcall(installActor,w,a,player,t)
                     if not installed then actorFailure(a,why) end
                 end
+                registerEnemy(s,a,bot)
                 log(("Spawned %s after %.2fs"):format(bot:GetFName():ToString(),t-a.time))
             end
         end
         if a.bot and valid(a.bot) and not a.bot:IsDead() then
-            guide(s,a,player,w)
+            if a.kind=="GreatUncleanOne" and update then watchSummons(s,a) end
+            if a.warpAt or a.hopAt then
+                local ok,why=pcall(guide,s,a,player,w)
+                if not ok then
+                    log(a.kind.." mobility fallback: "..tostring(why))
+                    pcall(moves.restore,a)
+                    if a.hop then pcall(function() a.bot:SetIsHopping(false) end) end
+                    a.warpAt,a.hopAt,a.hop=nil,nil,nil
+                end
+            else guide(s,a,player,w) end
             if a.visual then
                 local ok,err=pcall(updateActor,w,a,player,t)
                 if not ok then actorFailure(a,err) end
             end
         elseif a.bot or t-a.time>10 then
             if not a.bot then retry(s,a.job) else
+                if a.transit then moves.restore(a) end
                 if not a.possessed then s.kills=s.kills+1 end
+                watchSplit(s,a)
+                watchSummons(s,a)
+                enemyDrop(s,w,a)
                 local group=a.job.group
                 if group then group.left=group.left-1 end
                 if not a.possessed and a.floorNode and s.index==12 and phase=="playing" then
@@ -2421,6 +2955,8 @@ local function combat(w,p,dt)
             table.remove(s.active,i)
         end
     end
+    updateSplits(s,player)
+    updateSummons(s)
     -- Wave timers run independently of pending portals and the safety cap.
     if phase=="playing" then advance(s,w,player) end
     -- The source portal queue ticks every .02 seconds. Catch up at most
@@ -2457,12 +2993,13 @@ local function combat(w,p,dt)
             s.spawnAt=t+.5
             return
         end
-        -- Portal warnings also cover the player turning towards an initially
-        -- hidden point. Never retry a visible point as a bare spawn.
-        local success,sp=pcall(spawn,w,tag,point,true)
+        -- Split orbs are the warning for their own landing. Wave spawns
+        -- always keep the portal, even if the player was looking away.
+        local success,sp=pcall(spawn,w,tag,point,not job.split)
         if success then
-            log(("Spawn request %s %s portal at %.0f %.0f %.0f"):format(job.tag,
-                visible and "in-view" or "off-screen",point[1],point[2],point[3]))
+            if job.split then splitEffect(w,point) end
+            log(("Spawn request %s %s at %.0f %.0f %.0f"):format(job.tag,
+                job.split and "split" or (visible and "in-view portal" or "off-screen portal"),point[1],point[2],point[3]))
             table.insert(s.active,{spawner=sp,time=t,fly=fly,job=job})
         else
             log(sp)
@@ -2475,6 +3012,7 @@ local function combat(w,p,dt)
 end
 
 local function back(w)
+    results.clear(session)
     stopAudio(session,w)
     phase="returning"
     session=nil
@@ -2497,6 +3035,7 @@ local function tick()
         local failed=phase=="loading" and (travelWorld~=w:GetAddress() or
             H.GetGameplayStatics():GetRealTimeSeconds(w)-travelAt>90)
         if failed or phase=="playing" or phase=="returning" or phase=="complete" or phase=="defeated" then
+            results.clear(session)
             closeEffects(session)
             resumeCampaign()
             session=nil menu=nil phase="idle"
@@ -2513,6 +3052,7 @@ local function tick()
     if phase=="defeated" and session and session.world~=w:GetAddress() then
         -- A native reload can arrive before the widget callback. Only a
         -- replacement host world can enter this path, never the old corpse.
+        results.clear(session)
         travelWorld,session,sourceActor,cardAddress=session.world,nil,nil,nil
         phase="loading"
     end
@@ -2550,15 +3090,18 @@ local function tick()
         if phase~="defeated" then
             if not current and not screen then return end
             phase="defeated"
+            session.final=results.snapshot(session)
             stopAudio(session,w)
-            if current then
-                messages={}
-                notify(label("EndFail"),label("RoundReached").." "..session.index)
-                session.checkHUD=0
-                deliver(session,p)
+            messages={}
+        end
+        if screen then layoutDeath(screen,real) end
+        if session.panel and not session.panel.done then
+            local ok,err=pcall(results.update,session,w,real)
+            if not ok then
+                log("Game Over animation: "..tostring(err))
+                results.clear(session)
             end
         end
-        if screen then layoutDeath(screen) end
         return
     end
     local paused=gs:IsGamePaused(w)
